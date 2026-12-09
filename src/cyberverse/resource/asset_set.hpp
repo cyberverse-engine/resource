@@ -206,7 +206,7 @@ public:
    * @throw std::bad_alloc When the manager acquire or the lease/map insertion
    *        fails
    */
-  runtime::execution::handle acquire(uri target);
+  runtime::execution::handle<> acquire(uri target);
 
   /**
    * @brief Demand every URI in @p targets and track them as unloaded.
@@ -221,7 +221,7 @@ public:
    * @throw std::bad_alloc When the manager acquire or the lease/map insertion
    *        fails
    */
-  runtime::execution::handle acquire(std::span<const uri> targets);
+  runtime::execution::handle<> acquire(std::span<const uri> targets);
 
   /**
    * @brief Refresh the tracked map from the manager's current asset data.

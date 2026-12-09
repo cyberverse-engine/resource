@@ -10,20 +10,26 @@
  */
 #pragma once
 
-#include <atomic>
 #include <concepts>
 #include <cstddef>
+#include <expected>
 #include <memory>
 #include <ranges>
 #include <shared_mutex>
 #include <span>
+#include <string>
+#include <system_error>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 
 #include "cyberverse/resource/asset_data.hpp"
 #include "cyberverse/resource/asset_lease.hpp"
-#include "cyberverse/resource/recipe.hpp"
+#include "cyberverse/resource/detail/asset_slot_set.hpp"
+#include "cyberverse/resource/detail/producer_registry.hpp"
+#include "cyberverse/resource/detail/recipe_graph.hpp"
+#include "cyberverse/resource/producer_base.hpp"
+#include "cyberverse/resource/recipe_desc.hpp"
 #include "cyberverse/resource/uri.hpp"
 #include "cyberverse/resource/version.hpp"
 #include "cyberverse/runtime/execution/handle.hpp"
@@ -32,26 +38,32 @@ namespace cyberverse {
 namespace resource {
 
 namespace detail {
-
-class asset_slot;
-
+class load_coordinator;
 } // namespace detail
 
 /**
  * @brief Top-level facade that owns every asset slot and publishes asset data.
  *
- * The manager is the only component that creates slots and the only component
- * that may publish, replace, or release an asset slot's current
- * `std::shared_ptr<asset_data>`. Slots are held through
- * `std::shared_ptr<detail::asset_slot>` in one URI-keyed map; the managed
- * read-write lock protects the map and each slot's `data_`, while each slot's
- * demand count and the manager generation are atomics. Leases share ownership
- * of the slots, so they may outlive the manager; the manager must outlive every
+ * The manager owns one private nested `state`, which holds the committed
+ * `detail::recipe_graph`, the `detail::asset_slot_set`, and the single state
+ * mutex. It also owns the immutable `detail::producer_registry` used to resolve
+ * recipe producers and a `detail::load_coordinator` that validates and commits
+ * recipe updates. The state mutex protects both the graph and the published
+ * asset slots; `detail::asset_slot_set::generation()` is atomic. Slots are held
+ * through `std::shared_ptr<detail::asset_slot>` and leases share their
+ * ownership, so a lease may outlive the manager. The manager must outlive every
  * call made through it and every `asset_set` bound to it.
+ *
+ * This public header includes `detail/asset_slot_set.hpp`,
+ * `detail/recipe_graph.hpp`, and `detail/producer_registry.hpp` because the
+ * private state and registry are held by value. That is a deliberate exception
+ * to the usual public-header/detail-header boundary: consumers must not name or
+ * use the detail types exposed transitively. `detail::load_coordinator` is a
+ * friend and operates on the same private state.
  *
  * Demand and loading are one operation now: `acquire()` registers demand
  * synchronously and returns a tuple of the demand lease and a non-owning
- * `runtime::execution::handle` observing the background load it starts. The
+ * `runtime::execution::handle<>` observing the background load it starts. The
  * load pass is not implemented in this stage, so the handle is currently
  * unattached. The lease holds at most one demand reference per distinct URI.
  *
@@ -72,35 +84,40 @@ class asset_slot;
  * add a chunked synchronous API rather than an asynchronous acquire.
  *
  * Locking:
- * - `get()` (single and range), `compute_updates()`, `contains()`,
- *   `asset_count()`, and `use_count()` take the shared lock.
+ * - `get()` (single and range), `compute_updates()`, `asset_contains()`,
+ *   `asset_count()`, and `asset_use_count()` take the state shared lock.
  * - `acquire()` uses the shared fast path above and takes the unique lock only
  *   to create missing slots.
  * - The future publish and reaping paths take the unique lock. They replace a
- *   slot's `data_` and increment `generation_` inside that lock, so a reader
- *   that copies a value under the shared lock sees a consistent pair.
- * - `generation()` is a lock-free atomic load.
+ *   slot's `data_` and increment the slot set's generation inside that lock,
+ *   so a reader that copies a value under the shared lock sees a consistent
+ *   graph/data pair.
+ * - `asset_generation()` is a lock-free atomic load from the slot set.
  *
- * Versions and reaping: `generation_` is the epoch of the manager's published
- * asset-data table. A future publication pass increments it under the unique
- * lock and stores the new `asset_data` in the slot. Values do not carry a
- * generation themselves: `compute_updates` detects a change by comparing
- * `std::shared_ptr<asset_data>` identity, so republishing a URI always produces
- * a new pointer. A slot with demand count zero is not reaped by a lease
- * destructor (that would race with readers); the future update pass releases
- * the data and erases the map entry under the unique lock. That pass is not
- * implemented in this stage, so releasing a lease currently leaves the slot in
- * the map.
+ * Versions and reaping: the slot set's generation is the epoch of the
+ * manager's published asset-data table. A future publication pass increments it
+ * under the unique lock and stores the new `asset_data` in the slot. Values do
+ * not carry a generation themselves: `compute_updates` detects a change by
+ * comparing `std::shared_ptr<asset_data>` identity, so republishing a URI
+ * always produces a new pointer. A slot with demand count zero is not reaped by
+ * a lease destructor (that would race with readers); the future update pass
+ * releases the data and erases the map entry under the unique lock. That pass
+ * is not implemented in this stage, so releasing a lease currently leaves the
+ * slot in the map.
  *
- * Stage boundary: acquire, `get`, `compute_updates`, `contains`, `generation`,
- * `asset_count`, and `use_count` are implemented as in-memory
+ * Stage boundary: acquire, `get`, `compute_updates`, `asset_contains`,
+ * `asset_generation`, `asset_count`, and `asset_use_count` are implemented as
+ * in-memory
  * reads/bookkeeping. Loading, recipe evaluation, asset-data publication
  * (including generation bumps), and reaping are not implemented; acquire
  * returns an unattached load observer instead of starting a real task.
  *
- * Recipe storage: the manager owns a private `recipe_graph`. This stage
- * deliberately exposes no recipe registration or query API; the update pass
- * that consumes the graph is part of the next stage.
+ * Recipe storage: the private manager state owns the committed
+ * `detail::recipe_graph`. `spawn_upsert_recipe()` converts public `recipe_desc`
+ * values into internal definitions and submits a request to the manager-owned
+ * load coordinator. Graph validation, cycle detection, and commit are
+ * coordinator responsibilities; recipe query APIs and the stdexec execution
+ * path remain future work.
  *
  * Lifecycle: `asset_set` and every acquire call require a live manager. A lease
  * shares ownership of its slots through `detail::asset_slot`'s `shared_ptr`, so
@@ -111,21 +128,63 @@ class asset_slot;
  * callers. No background thread or task is started in this stage.
  *
  * The trivial observers (constructors/destructor, `get(uri)`, the range `get`
- * and `compute_updates` templates, `contains`, `generation`, `asset_count`)
- * are inline here; `latest_data_of()` lets those inline readers use the
- * incomplete `detail::asset_slot` without exposing the detail header, and it
- * lives in `manager.cpp`. `find_or_create_slot_locked`, `use_count`, and the
- * acquire overloads also live in `manager.cpp`.
+ * and `compute_updates` templates, `asset_contains`, `asset_generation`,
+ * `asset_count`) are inline here and forward to the private manager state.
+ * `asset_use_count` and the acquire overloads live in `manager.cpp`.
  */
 class manager {
+private:
+  /**
+   * @brief Committed manager state: graph, slots, and their shared lock.
+   *
+   * The single mutex protects both the recipe graph and the asset slot set, so
+   * a recipe commit can update configuration and published data atomically.
+   * This type is private to manager; the load coordinator is a friend so it can
+   * operate on the same private state without a public accessor.
+   */
+  struct state {
+    /** @brief Committed recipe topology and immutable definitions. */
+    detail::recipe_graph graph;
+
+    /** @brief Published asset slots and the asset-data generation. */
+    detail::asset_slot_set slots;
+
+    /** @brief Single lock protecting both @c graph and @c slots. */
+    mutable std::shared_mutex mutex;
+  };
+
+  friend class detail::load_coordinator;
+
 public:
-  manager() = default;
+  /** @brief Producer implementations keyed by their stable id. */
+  using producer_map_type = std::unordered_map<std::string, std::unique_ptr<producer_base>>;
+
+  /**
+   * @brief Create a manager with no producer implementations.
+   *
+   * The empty registry is valid for asset operations; recipe upserts that name
+   * a producer fail until a manager with a populated map is constructed.
+   */
+  manager();
+
+  /**
+   * @brief Create a manager owning @p producers.
+   *
+   * The map is moved into the manager-owned producer registry. Keys must be
+   * non-empty and values non-null.
+   *
+   * @param producers Complete producer id-to-implementation map
+   *
+   * @throw std::invalid_argument When an id is empty or an implementation is null
+   * @throw std::bad_alloc When allocating the registry map fails
+   */
+  explicit manager(producer_map_type producers);
 
   manager(const manager&) = delete;
   manager(manager&&) = delete;
   manager& operator=(const manager&) = delete;
   manager& operator=(manager&&) = delete;
-  ~manager() = default;
+  ~manager();
 
   /**
    * @brief Current published asset data of @p target.
@@ -140,9 +199,8 @@ public:
    *         not been loaded yet
    */
   [[nodiscard]] std::shared_ptr<asset_data> get(uri target) const {
-    std::shared_lock lock(mutex_);
-    auto slot_entry = slots_.find(target);
-    return slot_entry == slots_.end() ? nullptr : latest_data_of(slot_entry->second);
+    std::shared_lock lock(state_.mutex);
+    return state_.slots.data_of(state_.slots.find(target));
   }
 
   /**
@@ -168,9 +226,9 @@ public:
     requires std::same_as<std::ranges::range_value_t<Range>, uri>
   [[nodiscard]] std::unordered_map<uri, std::shared_ptr<asset_data>>
   get(Range&& targets, generation_type* out_generation = nullptr) const {
-    std::shared_lock lock(mutex_);
+    std::shared_lock lock(state_.mutex);
 
-    const generation_type generation = generation_.load(std::memory_order_acquire);
+    const generation_type generation = state_.slots.generation();
     if (out_generation != nullptr) {
       *out_generation = generation;
     }
@@ -180,8 +238,7 @@ public:
       data.reserve(static_cast<std::size_t>(std::ranges::size(targets)));
     }
     for (const uri target : targets) {
-      auto slot_entry = slots_.find(target);
-      data.emplace(target, slot_entry == slots_.end() ? nullptr : latest_data_of(slot_entry->second));
+      data.emplace(target, state_.slots.data_of(state_.slots.find(target)));
     }
     return data;
   }
@@ -229,15 +286,14 @@ public:
   template <std::ranges::input_range Range>
     requires std::convertible_to<std::ranges::range_reference_t<Range>, std::pair<uri, std::shared_ptr<asset_data>>>
   [[nodiscard]] updates_diff compute_updates(Range&& held) const {
-    std::shared_lock lock(mutex_);
+    std::shared_lock lock(state_.mutex);
 
     updates_diff result;
-    result.generation = generation_.load(std::memory_order_acquire);
+    result.generation = state_.slots.generation();
     for (auto&& entry : held) {
       const uri target = entry.first;
 
-      auto slot_entry = slots_.find(target);
-      std::shared_ptr<asset_data> current = slot_entry == slots_.end() ? nullptr : latest_data_of(slot_entry->second);
+      std::shared_ptr<asset_data> current = state_.slots.data_of(state_.slots.find(target));
       if (current != entry.second) {
         result.updated.emplace(target, std::move(current));
       }
@@ -254,9 +310,9 @@ public:
    * @param target URI to query
    * @return True when the slot is present in the manager map
    */
-  [[nodiscard]] bool contains(uri target) const {
-    std::shared_lock lock(mutex_);
-    return slots_.contains(target);
+  [[nodiscard]] bool asset_contains(uri target) const {
+    std::shared_lock lock(state_.mutex);
+    return state_.slots.contains(target);
   }
 
   /**
@@ -274,7 +330,7 @@ public:
    *
    * @throw std::bad_alloc When creating the slot or the lease map entry fails
    */
-  [[nodiscard]] std::tuple<asset_lease, runtime::execution::handle> acquire(uri target);
+  [[nodiscard]] std::tuple<asset_lease, runtime::execution::handle<>> acquire(uri target);
 
   /**
    * @brief Register demand for every distinct URI in @p targets and load them.
@@ -298,14 +354,45 @@ public:
    *
    * @throw std::bad_alloc When creating a slot or a lease entry fails
    */
-  [[nodiscard]] std::tuple<asset_lease, runtime::execution::handle> acquire(std::span<const uri> targets);
+  [[nodiscard]] std::tuple<asset_lease, runtime::execution::handle<>> acquire(std::span<const uri> targets);
+
+  /**
+   * @brief Build a recipe update and submit it to the load coordinator.
+   *
+   * Each description is converted into a `detail::recipe_definition` before
+   * queueing. This stage validates URI text, output kind, producer lookup,
+   * per-definition dependency structure, and the producer contract, but does
+   * not check whether dependency URIs exist in the graph, whether they form a
+   * cycle, or whether they overwrite an existing recipe. Those graph checks are
+   * performed by `detail::load_coordinator::pump()`.
+   *
+   * A synchronous conversion error completes the returned handle with
+   * `std::unexpected(error)`. On successful conversion the request is queued;
+   * graph validation, stdexec submission, and commit happen asynchronously.
+   * The returned handle is non-owning and remains valid while its shared
+   * completion state is alive.
+   *
+   * @pre `runtime::execution::default_scheduler()` has been initialized before
+   *      a valid update is submitted; otherwise the handle completes with the
+   *      scheduler's submission error.
+   *
+   * @param descriptions Public recipe descriptions to submit
+   * @return Typed completion observer for the submitted update
+   *
+   * @throw std::invalid_argument When definition construction rejects
+   *        duplicate/empty dependency names or duplicate dependency URIs
+   * @throw ... Whatever producer implementations throw from validate()
+   * @throw std::bad_alloc When constructing a definition or queue entry fails
+   */
+  [[nodiscard]] runtime::execution::handle<std::expected<void, std::error_code>>
+  spawn_upsert_recipe(std::span<const recipe_desc> descriptions);
 
   /**
    * @brief Generation of the published asset-data table.
    *
    * @return Manager generation; `initial_generation` before any publication
    */
-  [[nodiscard]] generation_type generation() const noexcept { return generation_.load(std::memory_order_acquire); }
+  [[nodiscard]] generation_type asset_generation() const noexcept { return state_.slots.generation(); }
 
   /**
    * @brief Number of assets currently tracked by the manager.
@@ -315,8 +402,8 @@ public:
    * @return Asset count
    */
   [[nodiscard]] std::size_t asset_count() const {
-    std::shared_lock lock(mutex_);
-    return slots_.size();
+    std::shared_lock lock(state_.mutex);
+    return state_.slots.size();
   }
 
   /**
@@ -329,56 +416,48 @@ public:
    * @param target URI to query
    * @return Demand count, or 0 when the slot does not exist
    */
-  [[nodiscard]] std::size_t use_count(uri target) const;
+  [[nodiscard]] std::size_t asset_use_count(uri target) const;
 
 private:
   /**
-   * @brief Published asset data of @p target_slot, which may be null.
+   * @brief Convert one public description into an internal definition.
    *
-   * Defined in `manager.cpp` so this public header can keep
-   * `detail::asset_slot` incomplete while the inline `get` overloads still read
-   * the current value.
+   * Resolves the target URI and kind, all dependency URIs, and the producer
+   * implementation; validates the producer contract; then constructs the
+   * immutable definition. The returned error has index 0 and is assigned the
+   * caller's input index. Exceptions from definition construction and producer
+   * validation are not caught here.
    *
-   * @param target_slot Slot to read; may be null
-   * @return Published data, or null when the slot is unloaded
+   * @param description Public recipe description
+   * @return Definition, or the first returned conversion/validation error
    *
-   * @pre The manager lock (shared or unique) is held by the caller
+   * @throw std::invalid_argument When the definition rejects duplicate/empty
+   *        dependency names or duplicate dependency URIs
+   * @throw ... Whatever the producer implementation throws from validate()
    */
-  [[nodiscard]] static std::shared_ptr<asset_data>
-  latest_data_of(const std::shared_ptr<detail::asset_slot>& target_slot) noexcept;
+  [[nodiscard]] std::expected<detail::recipe_definition, std::error_code>
+  make_recipe_definition(const recipe_desc& description) const;
 
   /**
-   * @brief Find or insert the slot for @p target.
+   * @brief Immutable producer registry.
    *
-   * Defined in `manager.cpp` because it needs the complete
-   * `detail::asset_slot` type to allocate the shared slot.
-   *
-   * @param target URI whose slot should be created or found
-   * @return Shared slot owned by the manager map and shared with leases
-   *
-   * @pre The manager's write lock is held
-   *
-   * @throw std::bad_alloc When allocating the slot or inserting it fails
+   * Declared before `state_` so graph definitions holding non-owning producer
+   * pointers are destroyed before the registry they point into.
    */
-  [[nodiscard]] std::shared_ptr<detail::asset_slot> find_or_create_slot_locked(uri target);
+  detail::producer_registry producers_;
 
-  /** @brief Protects `slots_` and each slot's published `data_`. */
-  mutable std::shared_mutex mutex_;
-
-  /** @brief Every tracked slot, keyed by URI; ownership is shared with leases. */
-  std::unordered_map<uri, std::shared_ptr<detail::asset_slot>> slots_;
+  /** @brief Private committed graph/slots state and its shared lock. */
+  state state_;
 
   /**
-   * @brief Private recipe storage.
+   * @brief Queueing and commit coordinator.
    *
-   * The update pass of the next stage consumes it. The API stage intentionally
-   * exposes no registration or query entry point, so the member is currently
-   * unused outside of construction.
+   * Declared after @c state_ so the coordinator is destroyed before the state
+   * and producer registry it references. `manager.hpp` holds it through a
+   * unique pointer because `load_coordinator.hpp` includes this header; the
+   * destructor is defined in manager.cpp where the type is complete.
    */
-  [[maybe_unused]] recipe_graph recipes_;
-
-  /** @brief Monotonic generation of the published asset-data table. */
-  std::atomic<generation_type> generation_{ initial_generation };
+  std::unique_ptr<detail::load_coordinator> coordinator_;
 };
 
 } // namespace resource

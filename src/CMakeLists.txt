@@ -10,11 +10,15 @@ target_include_directories(cyberverse_resource_static_lib PUBLIC ../src)
 # multi-URI demand lease, `manager.cpp` holds the manager
 # acquire/observation code, `asset_lease.cpp` the lease bookkeeping,
 # `asset_set.cpp` the demand tracking and snapshot publisher, and
-# `recipe.cpp` the dependency-edge/revision propagation. Loading, recipe
-# evaluation, and asset-data publication are still placeholders.
-# runtime supplies execution::handle, returned by manager::acquire and
-# asset_set::acquire; resource no longer references stdexec tasks or
-# scope_handle directly.
+# `detail/asset_slot_set.cpp` the internal slot storage. `detail/recipe_node.cpp` holds the
+# detail recipe-definition normalization, shared node/edge maintenance, and
+# load-plan validation. `detail/load_coordinator.cpp` holds queueing, claims
+# admission, job submission, cancellation, and commit; `detail/load_executor.cpp`
+# holds the wavefront producer execution. Node erasure, subgraph extraction, and
+# subgraph merge are declared on the internal base but are not implemented yet.
+# The acquire-driven background load and reaping are still placeholders.
+# runtime supplies execution::handle and stdexec; the detail producer interface
+# directly names stdexec::task, but resource still does not use scope_handle.
 set(
   HEADER_FILES
   cyberverse/resource.hpp
@@ -22,11 +26,26 @@ set(
   cyberverse/resource/asset_lease.hpp
   cyberverse/resource/asset_set.hpp
   cyberverse/resource/detail/asset_slot.hpp
+  cyberverse/resource/detail/recipe_graph_base.hpp
   cyberverse/resource/detail/uri_syntax.hpp
   cyberverse/resource/error.hpp
   cyberverse/resource/kind.hpp
   cyberverse/resource/manager.hpp
-  cyberverse/resource/recipe.hpp
+  cyberverse/resource/producer_base.hpp
+  cyberverse/resource/recipe_desc.hpp
+  cyberverse/resource/detail/asset_slot_set.hpp
+  cyberverse/resource/detail/load_claims.hpp
+  cyberverse/resource/detail/load_coordinator.hpp
+  cyberverse/resource/detail/load_executor.hpp
+  cyberverse/resource/detail/load_job.hpp
+  cyberverse/resource/detail/load_plan.hpp
+  cyberverse/resource/detail/load_plan_build.hpp
+  cyberverse/resource/detail/load_request.hpp
+  cyberverse/resource/detail/producer_registry.hpp
+  cyberverse/resource/detail/recipe_node.hpp
+  cyberverse/resource/detail/recipe_definition.hpp
+  cyberverse/resource/detail/recipe_graph.hpp
+  cyberverse/resource/detail/recipe_sub_graph.hpp
   cyberverse/resource/uno.hpp
   cyberverse/resource/uri.hpp
   cyberverse/resource/uri_literal.hpp
@@ -34,16 +53,24 @@ set(
 )
 
 # The URI layer needs the registry/parser and the kind/URI stream operators;
-# manager.cpp, asset_lease.cpp, asset_set.cpp, and recipe.cpp hold the
-# out-of-line data-model code.
+# manager.cpp, asset_lease.cpp, asset_set.cpp, detail/load_claims.cpp,
+# detail/load_coordinator.cpp, detail/load_plan_build.cpp,
+# detail/producer_registry.cpp, and detail/recipe_node.cpp hold the out-of-line
+# data-model code.
 set(
   SOURCE_FILES
   cyberverse/resource/asset_lease.cpp
+  cyberverse/resource/detail/asset_slot_set.cpp
+  cyberverse/resource/detail/load_claims.cpp
+  cyberverse/resource/detail/load_coordinator.cpp
+  cyberverse/resource/detail/load_executor.cpp
+  cyberverse/resource/detail/load_plan_build.cpp
   cyberverse/resource/asset_set.cpp
   cyberverse/resource/error.cpp
   cyberverse/resource/io.cpp
+  cyberverse/resource/detail/producer_registry.cpp
   cyberverse/resource/manager.cpp
-  cyberverse/resource/recipe.cpp
+  cyberverse/resource/detail/recipe_node.cpp
   cyberverse/resource/uri.cpp
 )
 
@@ -51,7 +78,7 @@ target_sources(cyberverse_resource_static_lib PUBLIC ${HEADER_FILES})
 target_sources(cyberverse_resource_static_lib PRIVATE ${SOURCE_FILES})
 
 find_package(Threads REQUIRED)
-# The data model returns runtime::execution::handle from acquire, so runtime is
+# The data model returns typed runtime::execution::handle values, so runtime is
 # a real public dependency. Runtime resolves its own dependencies (stdexec) and
 # is resolved by cmake/engine_dep_runtime.cmake.
 target_link_libraries(cyberverse_resource_static_lib PUBLIC Threads::Threads cyberverse::runtime::static_lib)

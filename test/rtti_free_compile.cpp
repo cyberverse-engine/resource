@@ -23,6 +23,10 @@ struct mesh_impl {
   int vertex_count = 0;
 };
 
+struct params_impl {
+  int format = 0;
+};
+
 } // namespace rtti_free_probe
 
 namespace cyberverse {
@@ -48,7 +52,11 @@ namespace rtti_free_probe {
       cyberverse::resource::create_kind::manual, 0, mesh_impl{ .vertex_count = 1 });
 
   const auto* typed = object->cast<cyberverse::resource::kind::mesh>();
-  return typed != nullptr ? typed->vertex_count : 0;
+  using params_type = cyberverse::resource::recipe_desc::producer_type::params_type;
+  params_type params{ params_impl{ .format = 3 } };
+  const params_type copy = params;
+  const auto* decoded = copy.as<params_impl>();
+  return (typed != nullptr ? typed->vertex_count : 0) + (decoded != nullptr ? decoded->format : 0);
 }
 
 } // namespace rtti_free_probe

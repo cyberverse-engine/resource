@@ -63,9 +63,8 @@ using asset_data_impl_type_t = typename asset_data_impl_type<K>::type;
  * @brief How a resource value was created.
  *
  * `manual` values are created by engine code directly and can never be
- * refreshed by a recipe. `recipe` values are produced by a `recipe_node` and
- * record that node's recipe hash so a future manager update pass can tell
- * whether the value is stale after the recipe changed. The enumerators are
+ * refreshed by a recipe. `recipe` values are produced by a recipe node whose
+ * producer evaluates the current graph definition. The enumerators are
  * append-only.
  */
 enum class create_kind : std::uint8_t {
@@ -109,7 +108,7 @@ struct asset_data_access {
    *
    * @param type Resource kind of the stored implementation
    * @param create_by How the value was created
-   * @param recipe_hash Recipe hash, or `0` when `create_by` is manual
+   * @param recipe_hash Caller integer metadata, or `0` when `create_by` is manual
    * @param impl Non-null owning pointer to the implementation value; the
    *        shared_ptr deleter must destroy the concrete type
    * @return Shared value; never null
@@ -135,8 +134,8 @@ struct asset_data_access {
  * `cast<kind>()` accessor, so no raw `void*` ever escapes the API.
  *
  * Values are immutable in the sense that they are never rebound: kind, creation
- * origin, recipe hash, and the implementation value are fixed for the object's
- * lifetime. A recipe refresh produces a new `asset_data` and the previous
+ * origin, integer metadata, and the implementation value are fixed for the
+ * object's lifetime. A recipe refresh produces a new `asset_data` and the previous
  * version stays alive while callers or pinned asset-set snapshots still hold
  * the `std::shared_ptr`.
  *
@@ -179,15 +178,13 @@ public:
   [[nodiscard]] create_kind create_by() const noexcept { return create_by_; }
 
   /**
-   * @brief Recipe hash that produced this value.
+   * @brief Caller-supplied integer metadata retained for API compatibility.
    *
-   * The hash is currently a plain `int` placeholder: `0` means the value was
-   * created manually and has no recipe hash, while recipe values carry a
-   * non-zero placeholder. A later stage replaces the type with a dedicated
-   * recipe hash type; the field, the factory parameter, and this accessor
-   * change together.
+   * `0` means manual creation; recipe-created values may carry a caller-defined
+   * non-zero marker. This is not a content hash and no recipe hashing system is
+   * planned.
    *
-   * @return Placeholder recipe hash, or `0` when `create_by()` is
+   * @return Integer metadata, or `0` when `create_by()` is
    *         `create_kind::manual`
    */
   [[nodiscard]] int recipe_hash() const noexcept { return recipe_hash_; }
@@ -232,7 +229,7 @@ private:
    *
    * @param type Resource kind of the stored implementation
    * @param create_by How the value was created
-   * @param recipe_hash Recipe hash, or `0` for manual data
+   * @param recipe_hash Caller integer metadata, or `0` for manual data
    * @param impl Non-null owning pointer to the implementation value
    */
   asset_data(resource::kind type, create_kind create_by, int recipe_hash, std::shared_ptr<void> impl) noexcept
@@ -249,10 +246,11 @@ private:
   create_kind create_by_;
 
   /**
-   * @brief Placeholder recipe hash, or `0` for manual data.
+   * @brief Opaque caller-supplied integer metadata, or `0` for manual data.
    *
-   * Assigned once at construction; the value never rebinds it. Replaced by a
-   * dedicated recipe hash type in a later stage.
+   * Assigned once at construction and never rebound. The value is retained as
+   * legacy metadata for API compatibility; it is not a content identity and no
+   * recipe hashing system is planned.
    */
   int recipe_hash_;
 
@@ -277,15 +275,14 @@ private:
  * rebuilding a resource always creates a new version rather than mutating an
  * existing one.
  *
- * The recipe hash is supplied by the caller: values built directly by engine
- * code pass `0` and `create_kind::manual`, while a future recipe evaluation
- * pass passes the producing node's recipe hash. The factory never invents a
- * hash, so a manual value can never claim to come from a recipe.
+ * The integer metadata is supplied by the caller: engine-created manual values
+ * pass `0`, while recipe-created values may pass a caller-defined non-zero
+ * marker. The factory never invents the value.
  *
  * @tparam K Resource kind; `asset_data_impl_type<K>` must be specialized
  * @param create_by How the value is created
- * @param recipe_hash Recipe hash, or `0` when @p create_by is
- *        `create_kind::manual`
+ * @param recipe_hash Caller-supplied integer metadata, or `0` when @p create_by
+ *        is `create_kind::manual`
  * @param impl Implementation value stored in the object
  * @return New shared value; never null
  *

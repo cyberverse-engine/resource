@@ -10,12 +10,13 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Catch2)
 
-# The URI identity layer and the design-stage data model API are both covered.
-# Manager loading, recipe evaluation, and asset-data publication are not
-# implemented yet, so their tests are contract and bookkeeping checks only.
+# The URI identity layer, data model, manager recipe loading, wavefront
+# producer execution, publication/generation, cancellation, and progress are
+# covered by the tests below.
 add_executable(
   cyberverse_resource_tests
   kind_test.cpp
+  load_executor_test.cpp
   resource_model_test.cpp
   uri_test.cpp
 )

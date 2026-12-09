@@ -22,9 +22,10 @@ namespace cyberverse {
 namespace resource {
 
 class asset_lease;
-class manager;
 
 namespace detail {
+
+class asset_slot_set;
 
 /**
  * @brief Internal logical resource slot bound one-to-one with a URI.
@@ -36,25 +37,25 @@ namespace detail {
  *
  * A slot is the identity behind a URI. Conceptually it is a sequence of
  * published `asset_data` values: the currently published value is held in
- * `data_` and the manager is the only component that may read or replace it. A
+ * `data_` and `asset_slot_set` is the only component that may read or replace it. A
  * null `data_` means the asset has not been loaded yet.
  *
- * Ownership: `manager` creates slots with `std::make_shared` and stores them in
- * its URI-keyed map, while `asset_lease` values share ownership through
+ * Ownership: `asset_slot_set` creates slots with `std::make_shared` and stores
+ * them in its URI-keyed map, while `asset_lease` values share ownership through
  * `std::shared_ptr`. A lease therefore keeps its slots alive even after the
- * manager has been destroyed; the manager's lock no longer protects the lease
- * lifetime, only `data_`.
+ * manager has been destroyed; the manager state lock no longer protects the
+ * lease lifetime, only `data_`.
  *
  * `use_count()` is the number of live demand references (`asset_lease` entries)
  * on the slot. It tracks *demand*, not actual usage: a caller may declare
- * demand early (preload) before it starts to consume the data. The manager only
- * releases `data_` and only removes the slot from its map when this count
+ * demand early (preload) before it starts to consume the data. The slot set
+ * only releases `data_` and only removes the slot from its map when this count
  * reaches zero on a future update pass, so a declared demand keeps the loaded
  * data alive even before it is used.
  *
  * Thread safety: `use_count()` is atomic and may be read from any thread.
- * `data_` is only read and written by `manager` while it holds its lock; no
- * other code may access it. `add_use()`/`remove_use()` are private and only
+ * `data_` is only read and written by `asset_slot_set` while the owning
+ * manager state lock is held; no other code may access it. `add_use()`/`remove_use()` are private and only
  * called by `asset_lease`.
  */
 class asset_slot {
@@ -62,8 +63,8 @@ public:
   /**
    * @brief Create an unloaded slot for @p target.
    *
-   * Normal code obtains slots from `manager`; this constructor exists so the
-   * manager can allocate map entries. It only records identity and does not
+   * Normal code obtains slots from `asset_slot_set`; this constructor exists so
+   * the slot set can allocate map entries. It only records identity and does not
    * publish any asset data.
    *
    * @param target URI identifying the slot; must be valid
@@ -93,7 +94,7 @@ public:
 
 private:
   friend class cyberverse::resource::asset_lease;
-  friend class cyberverse::resource::manager;
+  friend class asset_slot_set;
 
   /** @brief Register one demand reference; called only by `asset_lease`. */
   void add_use() noexcept { use_count_.fetch_add(1, std::memory_order_relaxed); }

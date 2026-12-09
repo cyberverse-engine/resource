@@ -20,16 +20,16 @@
 namespace cyberverse {
 namespace resource {
 
-asset_set::asset_set(manager& source) noexcept : source_(&source), generation_(source.generation()) {}
+asset_set::asset_set(manager& source) noexcept : source_(&source), generation_(source.asset_generation()) {}
 
-runtime::execution::handle asset_set::acquire(uri target) {
+runtime::execution::handle<> asset_set::acquire(uri target) {
   auto acquired = source_->acquire(target);
   leases_.merge(std::move(std::get<0>(acquired)));
   data_.try_emplace(target, nullptr);
   return std::move(std::get<1>(acquired));
 }
 
-runtime::execution::handle asset_set::acquire(std::span<const uri> targets) {
+runtime::execution::handle<> asset_set::acquire(std::span<const uri> targets) {
   auto acquired = source_->acquire(targets);
   leases_.merge(std::move(std::get<0>(acquired)));
   for (const uri target : targets) {
