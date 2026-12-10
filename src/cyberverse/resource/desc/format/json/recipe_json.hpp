@@ -2,7 +2,7 @@
  * @file recipe_json.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief JSON recipe configuration importer
- * @version 0.2
+ * @version 0.4
  * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
@@ -32,26 +32,37 @@ namespace desc {
  *     {
  *       "uri": "@script/org/name",
  *       "role": "intermediate",
- *       "dependencies": [ { "name": "input", "uri": "@image/org/name" } ],
+ *       "dependencies": {
+ *         "input": { "uri": "@image/org/name" }
+ *       },
  *       "producer": { "id": "script.source", "version": 1, "params": { } }
  *     }
  *   ]
  * }
  * @endcode
  *
- * `uri` and `producer.id` are required; `role` defaults to `intermediate`,
- * `producer.version` defaults to 1, and `params` must be an object when
- * present. `kind` is derived from `uri`. Unknown fields, invalid URIs, duplicate
- * recipe URIs, and duplicate dependency names are diagnostics. The import is
- * all-or-none.
+ * The adapter reuses Boost.JSON's described-class decoding. `schema`,
+ * `recipes`, each recipe's `uri`/`role`/`producer`, each producer's
+ * `id`/`version`, and each dependency's `uri` are required. Recipe
+ * `dependencies` and producer `params` are optional and decode to `nullopt`
+ * when absent; a producer `params` value is stored as a source fragment by the
+ * custom `producer_params` conversion. Recipe output kind is not part of the
+ * wire description; it is derived from `uri` during definition conversion.
+ *
+ * URI validity, non-empty dependency names, duplicate dependency URIs,
+ * self-dependencies, duplicate recipe URIs, producer lookup, and parameter
+ * decoding are deliberately **not** checked here. They are reported by
+ * `manager::make_recipe_definition()` / `spawn_upsert_recipe()` through the
+ * returned load handle. Missing required members fail during structural
+ * decoding with `schema_mismatch`.
  *
  * @param text JSON document; copied into the parsed tree
  * @param source_id Caller label copied into diagnostics
  * @return Descriptions, or one or more diagnostics
  *
- * @note Boost.JSON stores only the last value for duplicate object keys; this
- *       importer does not detect duplicate JSON keys. Document limits are
- *       enforced before descriptions are produced.
+ * @note Unknown fields are ignored and duplicate JSON keys are collapsed to the
+ *       last value; both are wire-format limits of the current DOM-based
+ *       decoder. Document limits are enforced before descriptions are produced.
  */
 [[nodiscard]] recipe_import_result parse_recipe_json(std::string_view text, std::string source_id = {});
 

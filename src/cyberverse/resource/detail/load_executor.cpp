@@ -98,8 +98,9 @@ stdexec::task<void> async_evaluate_node(const load_plan& plan,
     inputs.emplace_back(dependency.name, std::move(input));
   }
 
-  std::shared_ptr<asset_data> produced = co_await producer->execute(
-      definition->producer_desc().version, definition->producer_desc().params, std::span{ inputs });
+  const desc::producer_params params = definition->producer_desc().params.value_or(desc::producer_params{});
+  std::shared_ptr<asset_data> produced =
+      co_await producer->execute(definition->producer_desc().version, params, std::span{ inputs });
   if (!produced) {
     throw_load_error(std::errc::io_error);
   }

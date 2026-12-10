@@ -143,6 +143,8 @@ if(CYBERVERSE_RESOURCE_WITH_JSON)
   add_library(
     cyberverse_resource_recipe_json
     STATIC
+    cyberverse/resource/desc/format/json/described_json.hpp
+    cyberverse/resource/desc/format/json/described_recipe.hpp
     cyberverse/resource/desc/format/json/recipe_json.cpp
     cyberverse/resource/desc/format/json/recipe_json.hpp
     cyberverse/resource/desc/format/json/json_reader.hpp

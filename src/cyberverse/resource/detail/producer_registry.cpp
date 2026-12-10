@@ -61,10 +61,11 @@ producer_registry::decode(const producer_base& producer, std::uint32_t version, 
 
 std::expected<producer_registry::producer_params_type, std::error_code>
 producer_registry::bind_params(const producer_base& producer, const desc::producer& declaration) const {
-  if (declaration.params.state() != producer_params_type::value_state::source) {
-    return declaration.params;
+  const producer_params_type params = declaration.params.value_or(producer_params_type{});
+  if (params.state() != producer_params_type::value_state::source) {
+    return params;
   }
-  return decode(producer, declaration.version, declaration.params);
+  return decode(producer, declaration.version, params);
 }
 
 std::expected<producer_registry::producer_params_type, std::error_code>

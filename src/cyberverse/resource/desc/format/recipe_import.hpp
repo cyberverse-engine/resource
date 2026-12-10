@@ -2,7 +2,7 @@
  * @file recipe_import.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Format-neutral recipe import diagnostics and result types
- * @version 0.2
+ * @version 0.3
  * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
@@ -24,33 +24,21 @@ namespace desc {
 /**
  * @brief Error codes for whole-configuration recipe import.
  *
- * These codes describe wire-schema or file failures before a `recipe` is
- * produced. They are separate from `format_errc` (typed producer-parameter
- * decoding) and from `errc` (URI registration).
+ * These codes describe wire/file failures before a `recipe` is produced. They
+ * are separate from `format_errc` (typed producer-parameter decoding) and from
+ * `errc` (URI registration). Recipe semantics (URI validity, dependency names
+ * and uniqueness, kind agreement, producer lookup) are validated when a
+ * `desc::recipe` is converted into a `detail::recipe_definition`, not here.
  *
- * Enumerator values are stable; append new values.
+ * Enumerator values are stable once released; append new values.
  */
 enum class recipe_errc : int {
   /** @brief The source could not be opened or read */
   io_error = 1,
-  /** @brief The wire document is malformed */
+  /** @brief The wire document is malformed JSON */
   syntax_error,
   /** @brief The schema version or root shape is unsupported */
   schema_mismatch,
-  /** @brief A required field is absent */
-  missing_field,
-  /** @brief An object contains an unrecognized field */
-  unknown_field,
-  /** @brief A recipe or dependency URI is invalid */
-  invalid_uri,
-  /** @brief A recipe role is not recognized */
-  invalid_role,
-  /** @brief Two recipes use the same URI */
-  duplicate_recipe,
-  /** @brief One recipe declares the same dependency name twice */
-  duplicate_dependency,
-  /** @brief Producer params are not an object */
-  invalid_params,
   /** @brief A configured size/depth/count limit was exceeded */
   too_large,
 };
@@ -73,9 +61,10 @@ enum class recipe_errc : int {
 /**
  * @brief One human-readable import failure.
  *
- * Paths are JSON pointers for JSON sources (for example
- * `/recipes/2/producer/id`). The message is diagnostic detail; `code` is the
- * stable machine-readable value.
+ * Generic `boost::json::value_to` failures do not expose a JSON pointer, so
+ * the adapter currently leaves `path` empty and only the message describes the
+ * field. The message is diagnostic detail; `code` is the stable
+ * machine-readable value.
  */
 struct recipe_diagnostic {
   /** @brief Stable error code */
@@ -84,7 +73,7 @@ struct recipe_diagnostic {
   /** @brief Caller-provided source id or file path */
   std::string source;
 
-  /** @brief Source-format path of the failing element */
+  /** @brief Reserved source-format path; empty for generic conversion errors */
   std::string path;
 
   /** @brief Human-readable detail */

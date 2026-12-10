@@ -2,7 +2,7 @@
  * @file load_executor.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Wavefront execution of an immutable load plan
- * @version 0.1
+ * @version 0.2
  * @date 2026-12-09
  *
  * @copyright Copyright (c) 2026

@@ -2,7 +2,7 @@
  * @file resource_flow_test.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief End-to-end manager, producer, and acquire flow tests
- * @version 0.2
+ * @version 0.3
  * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
@@ -250,9 +250,9 @@ public:
   json +=
       R"(","role":"intermediate","producer":{"id":"script.source","version":1,"params":{"length":4,"tag":"src"}}},{"uri":")";
   json += pack_uri_text;
-  json += R"(","role":"terminal","dependencies":[{"name":"source","uri":")";
+  json += R"(","role":"terminal","dependencies":{"source":{"uri":")";
   json += script_uri_text;
-  json += R"("}],"producer":{"id":"binary.pack","version":1,"params":)";
+  json += R"("}},"producer":{"id":"binary.pack","version":1,"params":)";
   json += pack_params;
   json += "}}]}";
   return json;

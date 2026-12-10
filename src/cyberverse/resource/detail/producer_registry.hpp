@@ -2,7 +2,7 @@
  * @file producer_registry.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Immutable producer lookup and parameter decoding
- * @version 0.5
+ * @version 0.6
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -119,8 +119,8 @@ public:
    * @brief Bind a possibly source declaration through @p producer.
    *
    * The producer must already be resolved by the caller; this function does
-   * not look it up again. A decoded or empty declaration is returned as a copy
-   * without calling the producer. A source declaration is forwarded to
+   * not look it up again. A nullopt, decoded, or empty declaration is returned
+   * as a copy without calling the producer. A source declaration is forwarded to
    * `producer.load_params(version, params)`: its `error_code` is passed through
    * unchanged, a successful null value becomes empty parameters, and an
    * exception is converted to `std::errc::invalid_argument`.

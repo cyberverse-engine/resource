@@ -2,7 +2,7 @@
  * @file recipe.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Recipe description data model
- * @version 0.5
+ * @version 0.7
  * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
@@ -13,14 +13,14 @@
 #include <concepts>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
-#include <vector>
 
 #include "cyberverse/resource/desc/format.hpp"
-#include "cyberverse/resource/kind.hpp"
 
 namespace cyberverse {
 namespace resource {
@@ -28,6 +28,12 @@ namespace desc {
 
 template <class T, class Derived>
 class params_decoder_base;
+
+namespace detail {
+
+struct producer_params_access;
+
+} // namespace detail
 
 /**
  * @brief Visibility role of a recipe.
@@ -60,16 +66,14 @@ enum class recipe_role : std::uint8_t {
 }
 
 /**
- * @brief One named recipe dependency.
+ * @brief One recipe dependency.
  *
- * The name is the producer input port. Names are exact, case-sensitive, and
- * must be non-empty and unique within one recipe. The URI is the exact text of
- * the dependency recipe.
+ * The dependency name is the key of `recipe::dependencies`, so it is not stored
+ * twice. Names are exact, case-sensitive, and must be non-empty; URI text and
+ * uniqueness are validated while converting a `recipe` into a
+ * `detail::recipe_definition`.
  */
 struct recipe_dependency {
-  /** @brief Producer input name */
-  std::string name;
-
   /** @brief Exact URI text of the dependency recipe */
   std::string uri;
 };
@@ -220,6 +224,7 @@ public:
 private:
   template <class T, class Derived>
   friend class params_decoder_base;
+  friend struct detail::producer_params_access;
 
   /** @brief Wire format of @c text_ while in the source state. */
   recipe_format format_ = recipe_format::json;
@@ -241,23 +246,30 @@ struct producer {
   /** @brief Stable producer/loader identifier, for example `"texture.decode"` */
   std::string id;
 
-  /** @brief Producer implementation version; the default is the first version */
-  std::uint32_t version = 1;
+  /** @brief Producer implementation version; required for a wire description */
+  std::uint32_t version{};
 
-  /** @brief Producer parameters; empty when the producer has none */
-  producer_params params;
+  /**
+   * @brief Producer parameters, or nullopt when the producer has none.
+   *
+   * A wire description may omit the field; the manager normalizes nullopt to
+   * empty `producer_params` before converting the recipe into a definition.
+   */
+  std::optional<producer_params> params;
 };
 
 /**
  * @brief Description of one recipe and its producer.
  *
  * `recipe` is the public description of one recipe: the exact URI text, its
- * output kind, its visibility role, named dependency texts, and the producer
- * that builds the value. It is a plain aggregate with public fields and no
- * validation.
+ * visibility role, optional named dependency texts, and the producer that
+ * builds the value. It is a plain aggregate with public fields and no
+ * validation. The output kind is derived from `uri` during definition
+ * conversion; it is not stored separately.
  *
- * The descriptor stores text `uri` fields instead of `resource::uri` handles;
- * the import layer resolves and validates them.
+ * `uri`, `role`, and `producer` are required in a wire description. The import
+ * layer resolves and validates their contents; `dependencies` and producer
+ * `params` may be absent (`nullopt`).
  *
  * Producer parameters are either decoded process-local values (programmatic
  * construction) or a source fragment plus its wire format (string/stream/file
@@ -271,28 +283,21 @@ struct producer {
  */
 struct recipe {
   /** @brief Exact URI text of the asset this recipe builds */
-  std::string uri_text;
+  std::string uri;
+
+  /** @brief Visibility role of the recipe; required for a wire description */
+  recipe_role role{};
 
   /**
-   * @brief Resource kind this recipe produces.
+   * @brief Named recipe dependencies, or nullopt when none are declared.
    *
-   * The import layer must verify that this matches the kind encoded in
-   * `uri_text` before creating a `recipe_definition`.
+   * The map key is the producer input port. Decoding may collapse duplicate
+   * wire keys; empty names, exact URI validity, duplicates, and self-dependencies
+   * are validated while converting the description into a
+   * `detail::recipe_definition`. URI handles and ordering are internal to the
+   * definition. A nullopt value is treated as an empty dependency set.
    */
-  kind kind = kind::undefined;
-
-  /** @brief Visibility role of the recipe */
-  recipe_role role = recipe_role::intermediate;
-
-  /**
-   * @brief Named recipe dependencies.
-   *
-   * Order and duplicates are preserved verbatim; the import layer validates
-   * exact URI text, names, and kinds before creating a `recipe_definition`.
-   * Names are the producer input ports; URI handles and normalization are
-   * internal to `recipe_definition`.
-   */
-  std::vector<recipe_dependency> dependencies;
+  std::optional<std::unordered_map<std::string, recipe_dependency>> dependencies;
 
   /** @brief Producer that builds the value from the named dependency values */
   desc::producer producer;

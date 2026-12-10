@@ -2,7 +2,7 @@
  * @file resource.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Resource identities and data model all in one header
- * @version 0.14
+ * @version 0.16
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026

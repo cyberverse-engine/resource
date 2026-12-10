@@ -2,7 +2,7 @@
  * @file recipe_import.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Recipe import error category
- * @version 0.2
+ * @version 0.3
  * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
@@ -33,20 +33,6 @@ public:
       return "recipe source is malformed";
     case recipe_errc::schema_mismatch:
       return "recipe schema version or root shape is unsupported";
-    case recipe_errc::missing_field:
-      return "recipe source is missing a required field";
-    case recipe_errc::unknown_field:
-      return "recipe source contains an unknown field";
-    case recipe_errc::invalid_uri:
-      return "recipe contains an invalid URI";
-    case recipe_errc::invalid_role:
-      return "recipe role is not recognized";
-    case recipe_errc::duplicate_recipe:
-      return "recipe URI is declared more than once";
-    case recipe_errc::duplicate_dependency:
-      return "recipe dependency name is declared more than once";
-    case recipe_errc::invalid_params:
-      return "producer params must be an object";
     case recipe_errc::too_large:
       return "recipe source exceeds a configured limit";
     }

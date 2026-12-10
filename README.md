@@ -107,11 +107,14 @@ Boost.JSON reader (`format_json`) and the `recipe_json` importer. A core-only co
     itself is a no-op.
     The types live in `detail/recipe_node.hpp` and `detail/recipe_graph.hpp`.
   - `desc/recipe.hpp` is the public description layer in
-    `cyberverse::resource::desc`. `desc::recipe` carries `uri_text`, explicit
-    `kind`, `desc::recipe_role`, named `std::vector<desc::recipe_dependency>`,
-    and `desc::producer`; `desc::producer` carries `id`, `version`, and
-    `desc::producer_params`. The nested types were intentionally released to
-    namespace scope now that the namespace is dedicated to descriptions.
+    `cyberverse::resource::desc`. `desc::recipe` carries `uri`,
+    `desc::recipe_role`, optional name-keyed
+    `std::optional<std::unordered_map<std::string, desc::recipe_dependency>>`
+    dependencies, and `desc::producer`; `desc::recipe_dependency` stores only
+    the dependency URI, and `desc::producer` carries `id`, required `version`,
+    and optional `desc::producer_params`. The output kind is derived from `uri`
+    during definition conversion. The nested types were intentionally released
+    to namespace scope now that the namespace is dedicated to descriptions.
     `desc::producer_params` is a no-RTTI type-erased holder with `empty`,
     `decoded`, and `source` states. Source format/text are private; only
     `state()` is public, adapters create source values with
@@ -137,14 +140,21 @@ Boost.JSON reader (`format_json`) and the `recipe_json` importer. A core-only co
     `desc/format/json/json_reader.hpp`.
   - `recipe_json` (optional target) parses a JSON configuration from string,
     stream, or file into `std::vector<desc::recipe>`, using
+    `desc/format/json/described_recipe.hpp` Boost.Describe metadata and the
+    `desc/format/json/described_json.hpp` `producer_params` tag_invoke codec, with
     `desc::recipe_errc`/`desc::recipe_diagnostic` in
     `desc/format/recipe_import.hpp`; entry points are
     `desc::parse_recipe_json(...)` and `desc::parse_recipe_json_file(...)`.
-    The schema requires `schema == 1`, `recipes[]`, recipe `uri` (kind derived),
-    optional role/dependencies, and producer `id`/version/params; import is
-    all-or-none. Limits are 16 MiB, 4096 recipes, 256 dependencies per recipe,
-    and JSON depth 64. Boost.JSON collapses duplicate object keys to the last
-    value (duplicate-key rejection is a TODO).
+    The adapter reuses Boost.JSON described-class decoding: `schema`,
+    `recipes`, each recipe's `uri`/`role`/`producer`, each producer's
+    `id`/`version`, and each dependency `uri` are required; recipe
+    `dependencies` and producer `params` decode to `nullopt` when absent.
+    URI validity, empty dependency names, duplicate dependency URIs,
+    self-dependencies, duplicate recipe URIs, producer lookup, and parameter
+    decoding are validated by `manager::make_recipe_definition()` /
+    `spawn_upsert_recipe()`. Limits are 16 MiB, 4096 recipes, and JSON depth
+    64. Unknown fields are ignored and Boost.JSON collapses duplicate object
+    keys to the last value (duplicate-key rejection is a TODO).
   - `detail::recipe_definition` (in `detail/recipe_definition.hpp`) is the
     immutable internal content of one recipe: `uri`, explicit output `kind`,
     `role`, named dependency `uri`s normalized by exact text order, a

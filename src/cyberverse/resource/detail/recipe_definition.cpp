@@ -38,7 +38,7 @@ recipe_definition::recipe_definition(resource::uri target,
   if (producer_ == nullptr) {
     throw std::invalid_argument("recipe_definition: producer is null");
   }
-  if (producer_desc_.params.state() == desc::producer_params::value_state::source) {
+  if (producer_desc_.params && producer_desc_.params->state() == desc::producer_params::value_state::source) {
     throw std::invalid_argument("recipe_definition: producer params are still in source form");
   }
   if (!is_valid(kind_) || kind_ != target_.kind()) {

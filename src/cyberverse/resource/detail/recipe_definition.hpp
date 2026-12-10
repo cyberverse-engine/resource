@@ -2,7 +2,7 @@
  * @file recipe_definition.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Immutable, parsed content of one recipe
- * @version 0.5
+ * @version 0.6
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -80,12 +80,12 @@ public:
    * @param role Visibility role of the recipe
    * @param dependencies Named recipe dependencies
    * @param producer Resolved, non-owning producer implementation; must be non-null
-   * @param producer_desc Producer descriptor with id/version/params; params must
-   *        already be decoded
+   * @param producer_desc Producer descriptor with id/version/params; params may
+   *        be nullopt or must already be decoded
    *
    * @pre @p target and every dependency URI are valid
    * @pre No dependency equals @p target
-   * @pre `producer_desc.params.state() != value_state::source`
+   * @pre `!producer_desc.params || producer_desc.params->state() != value_state::source`
    *
    * @throw std::invalid_argument When @p kind is invalid/mismatched, a name is
    *        empty or duplicated, a dependency URI is duplicated, @p producer is

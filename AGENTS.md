@@ -127,9 +127,11 @@
   Nodes are non-copyable/non-movable.
 - `desc::recipe` (in `desc/recipe.hpp`) is the only public recipe description
   type; `producer_base` is the public producer interface. `desc::recipe` carries
-  `uri_text`, an explicit output `kind`, `desc::recipe_role`, named
-  `std::vector<desc::recipe_dependency>`, and `desc::producer`.
-  `desc::producer` carries `id`, `version`, and `desc::producer_params`.
+  `uri`, `desc::recipe_role`, an optional name-keyed
+  `std::optional<std::unordered_map<std::string, desc::recipe_dependency>>`
+  (the dependency value stores only its URI), and `desc::producer`. The output
+  kind is derived from `uri` during definition conversion. `desc::producer`
+  carries `id`, required `version`, and optional `desc::producer_params`.
   `desc::producer_params` has three states (`empty`, `decoded`, `source`):
   decoded is a producer-owned immutable `shared_ptr<const void>` value, while
   source is an unparsed, self-contained text fragment plus a
@@ -288,13 +290,17 @@
     `desc/format/json/recipe_json.hpp/.cpp` exposes
     `desc::parse_recipe_json(string/istream)` and
     `desc::parse_recipe_json_file(path)`.
-    The JSON schema requires `schema == 1`, `recipes[]`, recipe `uri` (kind is
-    derived), optional role (default intermediate) and named dependencies,
-    and producer `id`/version/params. Import is all-or-none; unknown fields,
-    invalid URIs/roles, duplicate recipe URIs, duplicate dependency names, and
-    non-object params are diagnostics. Limits: 16 MiB, 4096 recipes, 256
-    dependencies per recipe, JSON depth 64. Boost.JSON collapses duplicate
-    object keys to the last value; duplicate-key rejection is a TODO.
+    The JSON adapter reuses Boost.JSON described-class decoding: `schema`,
+    `recipes`, each recipe's `uri`/`role`/`producer`, each producer's
+    `id`/`version`, and each dependency `uri` are required; recipe
+    `dependencies` and producer `params` decode to `nullopt` when absent. URI
+    validity, empty dependency names, duplicate dependency URIs,
+    self-dependencies, duplicate recipe URIs, producer lookup, and parameter
+    decoding belong to the manager's `desc::recipe` ->
+    `detail::recipe_definition` conversion and are not importer diagnostics.
+    Limits: 16 MiB, 4096 recipes, JSON depth 64. Unknown fields are ignored;
+    Boost.JSON collapses duplicate object keys to the last value, and
+    duplicate-key rejection remains a TODO.
 - `detail::asset_slot_set` (in `detail/asset_slot_set.hpp`) owns the slot map
   and atomic asset-data generation. It has no mutex: the owning
   `manager::state::mutex` serializes access except `generation()`.
@@ -516,9 +522,8 @@
   asset_set acquire/update/pin behavior, the `detail::recipe_graph` API
   (node dedupe, named edges, duplicate name/URI/self/cycle rejection, symmetric
   adjacency, name/URI removal, dependency-closure extraction, and self/candidate
-  merging), the `desc::recipe` field/kind/default/
-  aggregate contract, `detail::recipe_definition` kind/named-dependency
-  normalization, node definition attachment, valid/invalid
+  merging), the `desc::recipe` field/default/aggregate contract,
+  `detail::recipe_definition` kind/named-dependency normalization, node definition attachment, valid/invalid
   `detail::load_plan` construction, the manager/asset_slot_set API shape,
   async spawn prebuild/graph-validation handles, async task completion/commit,
   valid dependent requests, claims conflict combinations, producer registry
@@ -539,9 +544,10 @@
   missing-field defaults, unknown-field/type/range errors, a custom
   `params_decoder<T>` specialization, source-state dispatch, and the
   JSON-disabled `unsupported_format` path using an in-memory reader.
-  `recipe_json_test.cpp` covers valid string/stream/file imports, kind
-  derivation, schema/field/role/URI errors, duplicate recipe/dependency
-  diagnostics, params non-object rejection, and file I/O errors.
+  `recipe_json_test.cpp` covers valid string/stream/file imports, required and
+  optional fields, structural decode/encode, unknown-field/duplicate-key
+  behavior, type/schema errors, and file I/O errors; semantic URI/dependency
+  validation is covered by the manager/model tests.
   `resource_flow_test.cpp` is the public-surface integration test: a real JSON
   configuration parsed by `recipe_json` and fake script/binary producers using
   `params_decoder<T>` drive config upsert, acquire reuse of published values,

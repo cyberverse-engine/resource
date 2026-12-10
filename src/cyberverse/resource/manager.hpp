@@ -2,7 +2,7 @@
  * @file manager.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Top-level resource manager facade
- * @version 0.11
+ * @version 0.12
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -381,9 +381,10 @@ public:
    * @brief Build a recipe update and submit it to the load coordinator.
    *
    * Each description is converted into a `detail::recipe_definition` before
-   * queueing. This stage validates URI text, output kind, producer lookup,
-   * per-definition dependency structure, and the producer contract, and it
-   * decodes source producer parameters through the resolved producer. It does
+   * queueing. This stage validates URI text, derives the output kind from the
+   * URI, validates producer lookup, per-definition dependency structure, and
+   * the producer contract, and it decodes source producer parameters through
+   * the resolved producer. It does
    * not check whether dependency URIs exist in the graph, whether they form a
    * cycle, or whether they overwrite an existing recipe. Those graph checks are
    * performed by `detail::load_coordinator::pump()`.
@@ -403,8 +404,8 @@ public:
    * @param descriptions Public recipe descriptions to submit
    * @return Typed completion observer for the submitted update
    *
-   * @throw std::invalid_argument When definition construction rejects
-   *        duplicate/empty dependency names or duplicate dependency URIs
+   * @throw std::invalid_argument When a dependency name is empty or a batch
+   *        contains duplicate recipe URIs
    * @throw ... Whatever producer implementations throw from validate()
    * @throw std::bad_alloc When constructing a definition or queue entry fails
    */
@@ -452,11 +453,10 @@ private:
    * for a recipe, so one description performs exactly one registry lookup.
    *
    * @param description Public recipe description
-   * @return Definition, or the first URI/kind/producer/parameter/validation
-   *         error
+   * @return Definition, or the first URI/producer/parameter/validation error
    *
-   * @throw std::invalid_argument When the definition rejects duplicate/empty
-   *        dependency names or duplicate dependency URIs
+   * @throw std::invalid_argument When a dependency name is empty, a dependency
+   *        URI is duplicated or equals the target, or the producer id is empty
    * @throw ... Whatever the producer implementation throws from validate()
    */
   [[nodiscard]] std::expected<detail::recipe_definition, std::error_code>

@@ -2,7 +2,7 @@
  * @file manager.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Implementation of manager asset operations and recipe upsert
- * @version 0.8
+ * @version 0.9
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -18,6 +18,7 @@
 #include <span>
 #include <system_error>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -152,12 +153,12 @@ manager::load_handle_type manager::submit_acquire(std::vector<uri> targets) {
 
 std::expected<detail::recipe_definition, std::error_code>
 manager::make_recipe_definition(const desc::recipe& description) const {
-  const auto target = make_uri(description.uri_text);
+  const auto target = make_uri(description.uri);
   if (!target) {
     return std::unexpected(target.error());
   }
 
-  if (!is_valid(description.kind) || description.kind != target->kind()) {
+  if (description.producer.id.empty()) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
 
@@ -167,37 +168,47 @@ manager::make_recipe_definition(const desc::recipe& description) const {
   }
 
   std::vector<detail::recipe_definition::dependency_type> dependencies;
-  dependencies.reserve(description.dependencies.size());
-  for (const desc::recipe_dependency& dependency : description.dependencies) {
-    const auto dependency_uri = make_uri(dependency.uri);
-    if (!dependency_uri) {
-      return std::unexpected(dependency_uri.error());
+  if (description.dependencies) {
+    dependencies.reserve(description.dependencies->size());
+    std::unordered_set<resource::uri> dependency_uris;
+    dependency_uris.reserve(description.dependencies->size());
+    for (const auto& [name, dependency] : *description.dependencies) {
+      if (name.empty()) {
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+      }
+      const auto dependency_uri = make_uri(dependency.uri);
+      if (!dependency_uri) {
+        return std::unexpected(dependency_uri.error());
+      }
+      if (*dependency_uri == *target) {
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+      }
+      if (!dependency_uris.insert(*dependency_uri).second) {
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+      }
+      dependencies.push_back({ .name = name, .uri = *dependency_uri });
     }
-    if (*dependency_uri == *target) {
-      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-    }
-    dependencies.push_back({ .name = dependency.name, .uri = *dependency_uri });
   }
+
+  // Normalize the optional wire params before binding so the definition always
+  // stores an engaged, decoded producer descriptor.
+  desc::producer producer_description{
+    .id = description.producer.id,
+    .version = description.producer.version,
+    .params = description.producer.params.value_or(desc::producer_params{}),
+  };
 
   // Source parameters come from the wire/import layer and are decoded by the
   // producer resolved above. Binding here keeps producer resolution to exactly
   // one boundary and guarantees every definition stores decoded parameters.
-  auto params = producers_.bind_params(*producer, description.producer);
+  auto params = producers_.bind_params(*producer, producer_description);
   if (!params) {
     return std::unexpected(params.error());
   }
 
+  producer_description.params = std::move(*params);
   detail::recipe_definition definition{
-    *target,
-    description.kind,
-    description.role,
-    std::move(dependencies),
-    producer,
-    desc::producer{
-        .id = description.producer.id,
-        .version = description.producer.version,
-        .params = std::move(*params),
-    },
+    *target, target->kind(), description.role, std::move(dependencies), producer, std::move(producer_description),
   };
 
   std::vector<producer_base::input_declaration_type> declarations;
@@ -206,7 +217,8 @@ manager::make_recipe_definition(const desc::recipe& description) const {
     declarations.emplace_back(dependency.name, dependency.uri.kind());
   }
 
-  if (!producer->validate(definition.producer_desc().version, definition.producer_desc().params, declarations)) {
+  const desc::producer_params& definition_params = *definition.producer_desc().params;
+  if (!producer->validate(definition.producer_desc().version, definition_params, declarations)) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
 
@@ -222,10 +234,15 @@ manager::load_handle_type manager::spawn_upsert_recipe(std::span<const desc::rec
   request.kind = detail::load_request_kind::update;
   request.definitions.reserve(descriptions.size());
 
+  std::unordered_set<resource::uri> targets;
+  targets.reserve(descriptions.size());
   for (const desc::recipe& description : descriptions) {
     auto definition = make_recipe_definition(description);
     if (!definition) {
       return make_completed_load(std::unexpected(definition.error()));
+    }
+    if (!targets.insert(definition->uri()).second) {
+      return make_completed_load(std::unexpected(std::make_error_code(std::errc::invalid_argument)));
     }
     request.definitions.push_back(std::make_shared<const detail::recipe_definition>(std::move(*definition)));
   }

@@ -42,8 +42,8 @@ detail::asset_slot_set（无内部锁；caller 持 manager::state::mutex）
  ├── generation()：atomic load
  └── publish / advance_generation：已实现，供 commit 使用
 
-desc::recipe（公开描述；uri_text/kind/role/named dependencies/producer）
- ├── desc::recipe_dependency{name, uri}
+desc::recipe（公开描述；uri/role/optional name→dependency map/producer；kind 从 uri 派生）
+ ├── desc::recipe_dependency{uri}（name 是 dependencies 的 key）
  └── desc::producer{id, version, producer_params}
 detail::recipe_definition（不可变内部内容；uri/kind/role/命名规范化 deps/producer* + producer_desc）
 detail::recipe_graph（内部 node/edge API，无 revision；committed graph 与候选快照共用）
@@ -176,14 +176,15 @@ state state_;
 
 ### 3.7 `desc/recipe.hpp`
 
-`desc::recipe` 是唯一公开的 recipe 描述类型：`uri_text`、显式 `kind`、`desc::recipe_role`、命名 `std::vector<desc::recipe_dependency>`、`desc::producer`。`desc::producer` 携带 `id`、`version`、`desc::producer_params`。这些类型均已从旧的嵌套结构释放为 `cyberverse::resource::desc` 下的 namespace-level 类型。`desc::producer_params` 用 `shared_ptr<const void>` 做无 RTTI 类型擦除，实际类型由 producer 按 version 校验。params 有三种状态：`empty`、`decoded`（程序化构造的 typed 值）与 `source`（wire adapter 通过 `desc::producer_params::from_source(desc::recipe_format, text)` 原样保存的自包含文本 + 格式标签；空文本归约为 empty）。source 的 format/text 是私有的，只公开 `state()`；typed 解码统一走可选头 `desc/format_decoder.hpp` 的 `desc::params_decoder<T>`。source 只是暂存态，必须在 `manager::make_recipe_definition()` 中经 producer registry 的 `bind_params()` 由 producer 的 `load_params()` 解码后才能构造 `detail::recipe_definition`；definition 构造函数拒绝 source 参数。adapter 只做结构解析与文本暂存，不需要 producer registry。
+`desc::recipe` 是唯一公开的 recipe 描述类型：`uri`、`desc::recipe_role`、可选 name→dependency 的 `std::optional<std::unordered_map<std::string, desc::recipe_dependency>>`、`desc::producer`；`desc::recipe_dependency` 只保存依赖 URI。`desc::producer` 携带必填 `id`/`version` 和可选的 `desc::producer_params`。输出 kind 不存放在 `desc::recipe` 中，而是在 definition 转换时由 URI 派生。这些类型均已从旧的嵌套结构释放为 `cyberverse::resource::desc` 下的 namespace-level 类型。`desc::producer_params` 用 `shared_ptr<const void>` 做无 RTTI 类型擦除，实际类型由 producer 按 version 校验。params 有三种状态：`empty`、`decoded`（程序化构造的 typed 值）与 `source`（wire adapter 通过 `desc::producer_params::from_source(desc::recipe_format, text)` 原样保存的自包含文本 + 格式标签；空文本归约为 empty）。source 的 format/text 是私有的，只公开 `state()`；typed 解码统一走可选头 `desc/format_decoder.hpp` 的 `desc::params_decoder<T>`。source 只是暂存态，必须在 `manager::make_recipe_definition()` 中经 producer registry 的 `bind_params()` 由 producer 的 `load_params()` 解码后才能构造 `detail::recipe_definition`；definition 构造函数拒绝 source 参数。adapter 只做结构解析与文本暂存，不需要 producer registry。
 
 ### 3.7.1 `desc/format_decoder.hpp` 与 `desc/format/`
 
 - `desc::recipe_format`（`desc/format.hpp`）是 append-only enum：`json`、保留 `yaml`/`xml`；`desc/format_error.hpp` 定义 `desc::format_errc`（unsupported_format/invalid_state/syntax_error/type_mismatch/unknown_field/out_of_range/element_count_mismatch）。
 - `desc::params_decoder<T>{}.decode(params, value)` 由 `desc::params_decoder_base` 持有格式分派：检查 source 状态，按私有 format 构造 reader，再调用 `decode_value(reader, value)`；未启用的格式走 `default` 返回 `unsupported_format`。primary template 用 Boost.Describe 遍历 public 成员，先拒绝未知字段，再递归解码；缺失字段保留默认值。库内特化覆盖 bool、有符号/无符号整数、float/double、string、vector、map、optional、described enum；producer 可全特化 `desc::params_decoder<T>` 只实现 `decode_value`。
 - reader 接口是模板化的 const 值类型（valid/error/is_null/member/for_each_member/for_each_element/as_bool/as_int64/as_uint64/as_double/as_string）；JSON reader 在 `desc/format/json/json_reader.hpp`，解析一次并共享根 `boost::json::value`。decoder 测试使用内存 reader，不依赖 Boost.JSON。
-- `desc/format/recipe_import.hpp/.cpp` 是无 Boost 的共享 import 层：`desc::recipe_errc`、`desc::recipe_diagnostic{code, source, path, message}`、`desc::recipe_import_result = expected<vector<desc::recipe>, vector<desc::recipe_diagnostic>>`。`desc/format/json/recipe_json.hpp/.cpp` 提供 `desc::parse_recipe_json(string/istream)` 与 `desc::parse_recipe_json_file(path)`；schema 为 `schema:1` + `recipes[]`，recipe 必填 `uri`（kind 派生）、可选 role/命名 dependencies、必填 producer `id`（version 默认 1、params 必须是对象）。导入 all-or-none；未知字段、非法 URI/role、重复 recipe URI、重复依赖名、非对象 params 都产生 diagnostic。限制：16 MiB、4096 recipes、每 recipe 256 依赖、JSON 深度 64。Boost.JSON 对重复 key 取最后一个值，重复 key 拒绝尚未实现（TODO）。
+- `desc/format/recipe_import.hpp/.cpp` 是无 Boost 的共享 import 层：`desc::recipe_errc`、`desc::recipe_diagnostic{code, source, path, message}`、`desc::recipe_import_result = expected<vector<desc::recipe>, vector<desc::recipe_diagnostic>>`。`desc/format/json/recipe_json.hpp/.cpp` 提供 `desc::parse_recipe_json(string/istream)` 与 `desc::parse_recipe_json_file(path)`；schema 为 `schema:1` + `recipes[]`；Boost.JSON 内置 described-class 解码要求 recipe 的 `uri`/role/producer、producer 的 `id`/version、dependency 的 `uri` 存在；recipe `dependencies` 与 producer `params` 可缺省并解码为 `nullopt`。`producer_params` 使用自定义 tag_invoke 保存原始 JSON 片段。解码不做 recipe 语义校验：非法 URI、空依赖名、重复依赖 URI、自依赖、重复 recipe URI、producer 查找与参数解码都在 `desc::recipe` → `detail::recipe_definition` 转换（manager）中处理。限制：16 MiB、4096 recipes、JSON 深度 64。未知字段忽略；Boost.JSON 对重复 key 取最后一个值，重复 key 拒绝尚未实现（TODO）。
+- JSON recipe 元数据在可选头 `desc/format/json/described_recipe.hpp`（Boost.Describe）中声明，通用 tag_invoke codec 在 `desc/format/json/described_json.hpp`；`producer_params` 使用自定义 `tag_invoke` 保留原始 JSON 片段。两者都只在 JSON target 中编译。
 - 构建边界：核心 target 不链接 Boost；`CYBERVERSE_RESOURCE_WITH_FORMAT_DECODER`（默认 ON）提供 header-only `cyberverse::resource::format_decoder`（Boost.Describe）；`CYBERVERSE_RESOURCE_WITH_JSON`（默认 ON）提供 `cyberverse::resource::format_json`/`recipe_json`（Boost.JSON）。include `desc/format_decoder.hpp` 的 producer 必须链接 `format_decoder` 和所有已启用格式 target。
 
 `detail::recipe_graph` 同时表示 committed graph 与候选快照（`unique_ptr<const recipe_graph>`）；external 依赖/`validate()`/`external_dependency_count()` 已删除。`build_sub_graph` 返回 owned graph，`merge_sub_graph` 已实现；节点删除（`erase_node`）仍只有声明。
@@ -339,7 +340,7 @@ set.get(uri);                                 // 当前跟踪值
 - **F13 图变更成本**：`add_dependency` 的环检测是 O(V+E)，边增删本身是摊还 O(1)；`build_sub_graph`/`merge_sub_graph` 已实现（merge 先整体预检再 apply，apply 阶段只提供 basic guarantee）；`erase_node` 实现时需要明确遍历与异常保证成本。
 - **F14 仅声明 API 不可调用**：`erase_node` 目前只有声明没有定义；若被调用会产生链接错误，测试只用 `decltype` 固定签名。`build_sub_graph`/`merge_sub_graph` 已实现并有运行时用例。
 - **F15 失败面**：不扩展 `errc`；失败经 handle 的 `status() == handle_status::error`/`update_result` 表达，错误类型下一阶段再定。
-- **F16 recipe 输入链路部分完成**：`spawn_upsert_recipe` 已实现 URI/kind/依赖/producer 解析与单 `error_code`，coordinator 负责最终图校验；仍缺 `recipe_source`/priority/cache/weight/declaration_path、JSON adapter、schema/canonicalization、source update 与 stage。
+- **F16 recipe 输入链路部分完成**：`spawn_upsert_recipe` 已实现 URI/依赖/producer 解析与单 `error_code`，coordinator 负责最终图校验；JSON adapter 与 Boost.Describe 结构化解码已实现，仍缺 `recipe_source`/priority/cache/weight/declaration_path、schema/canonicalization、source update 与 stage。
 - **F17 recipe 身份**：已决定不实现 recipe hash；recipe_node/graph 不保存 revision 或 hash，`asset_data::recipe_hash()` 仅作为 legacy int 元数据保留。
 - **F18 单一 graph 类型**：已合并原 `recipe_graph`/`recipe_sub_graph`/`recipe_graph_base`；候选快照由 `unique_ptr<const recipe_graph>` 表达，不再有子图特有类型。`build_sub_graph` 返回 owned graph，`merge_sub_graph` 支持自合并 no-op；`erase_node` 仍未实现。
 - **F19 load plan 的 builder/loader/commit 已接入**：`load_plan` 由 `detail::load_plan_build` 从图与 request 派生；`detail::load_executor` 按依赖深度分波并并发执行；coordinator 负责提交与成功门控；commit 回滚仍未实现。
@@ -356,7 +357,7 @@ set.get(uri);                                 // 当前跟踪值
 - `manager::state` + `detail::asset_slot_set`：graph/slots 同一把 state mutex；slot 查找/创建/计数/generation；manager 转发。
 - manager：`get`、range `get`、`compute_updates` + `updates_diff`、`asset_contains`、`asset_generation`、`asset_count`、`asset_use_count`、同步 `acquire`（按需提交 acquire request，返回 typed handle）、`spawn_upsert_recipe`、manager-owned producer_registry 与 load_coordinator。
 - `detail::recipe_graph`：节点查询、带 name 的 DAG 边、`size`/`edge_count`、`for_each_node`、环/自依赖/重复 name/重复边拒绝；无 revision/hash。
-- `desc::recipe`：公开描述、嵌套 dependency/producer/params 类型、kind；`detail::recipe_definition`：不可变内容、kind、命名依赖排序/唯一性校验、node definition payload。
+- `desc::recipe`：公开描述、optional dependency map、producer/params 类型；输出 kind 由 URI 派生；`detail::recipe_definition`：不可变内容、kind、命名依赖排序/唯一性校验、node definition payload。
 - `detail::load_plan`：完整子图快照、pinned 输入、dirty/load、order、全节点 definition 校验。
 - 仅声明（未实现）：`erase_node`。`build_sub_graph`/`merge_sub_graph`、`asset_slot_set::publish`/`advance_generation`、claim admission、plan builder 与波前 producer 执行已实现。
 - `asset_set`：私有 lease + map + generation；acquire/update/get/pin 行为不变，构造改用 `asset_generation`。
@@ -404,8 +405,8 @@ ctest --test-dir /tmp/cyberverse-resource-model-test --output-on-failure
 测试分三层：
 
 - 编译期契约：`static_assert` 钉住 asset_data 非多态/final/工厂/cast/无 generation 访问器、`asset_data_impl_type`、manager acquire tuple、range get 返回 map、`compute_updates` 接受 pair 序列与调用方 map、`updates_diff` 形状、旧 `multi_get_result`/async load 入口/manager 旧名不存在、asset_set 的 acquire/update/get/pin 形状、detail recipe 依赖视图/边 API、desc::recipe aggregate/字段类型与 params 三态/`from_source`、detail recipe_definition/accessor、node definition payload、detail recipe_graph 不可拷贝/移动与 build/merge 形状、detail load_plan move-only/accessor、erase/build/merge `decltype`、asset_slot_set/load_request/claims/job/coordinator/producer_registry（含 `bind_params`）的 `decltype` 契约、asset_set::snapshot 可复制、lease 不暴露 `get()`。
-- 运行时结构：lease 需求计数、manager acquire tuple、range get generation、compute_updates、asset_set acquire/update/pin、detail recipe DAG（节点去重、边拒绝、边删除与正反邻接）、desc::recipe 默认值与 source/decoded params、detail recipe_definition 排序去重与 source 参数拒绝、node definition 挂载/替换、detail load_plan 合法/非法构造、detail recipe_graph 自合并 no-op、`bind_params` 的透传/解码/错误码/异常兜底、manager 端到端 source params 解码，以及 `build_acquire_plan` 的闭包/materialization/已发布跳过/未知目标与 manager acquire 的 no-op/unknown/deferred/cancel 路径。
-- 格式层：`format_decoder_test.cpp` 覆盖 Describe 聚合/标量/容器/optional/enum、缺失字段默认值、未知字段/类型/范围/枚举错误、自定义 `desc::params_decoder<T>` 特化、source 分派以及 JSON 关闭时的 `unsupported_format`；`recipe_json_test.cpp` 覆盖 string/stream/file、kind 派生、schema/字段/role/URI/重复 recipe/重复依赖/params 非对象/file I/O 诊断。
+- 运行时结构：lease 需求计数、manager acquire tuple、range get generation、compute_updates、asset_set acquire/update/pin、detail recipe DAG（节点去重、边拒绝、边删除与正反邻接）、desc::recipe required/optional 字段与 source/decoded params、detail recipe_definition 排序去重与 source 参数拒绝、node definition 挂载/替换、detail load_plan 合法/非法构造、detail recipe_graph 自合并 no-op、`bind_params` 的透传/解码/错误码/异常兜底、manager 端到端 source params 解码，以及 `build_acquire_plan` 的闭包/materialization/已发布跳过/未知目标与 manager acquire 的 no-op/unknown/deferred/cancel 路径。
+- 格式层：`format_decoder_test.cpp` 覆盖 Describe 聚合/标量/容器/optional/enum、缺失字段默认值、未知字段/类型/范围/枚举错误、自定义 `desc::params_decoder<T>` 特化、source 分派以及 JSON 关闭时的 `unsupported_format`；`recipe_json_test.cpp` 覆盖 string/stream/file、结构化解码/编码往返、optional dependencies/params、未知字段/重复 key 行为、required-field/type/schema 错误和 file I/O 诊断；URI/依赖等语义校验由 manager/model 测试覆盖。
 - 公开面串联（`test/resource_flow_test.cpp`）：用真实 JSON config（`recipe_json` 解析）+ fake script/binary producers（`params_decoder<T>`）覆盖 config upsert 后 acquire 复用、acquire-first（首次 unknown 失败、upsert 后成功）、in-flight update 下的 deferred acquire、asset_set 跟踪/pin、以及 params 解码失败在入队前报错。
 - 测试只对仍只有声明的 `erase_node` 做 `decltype` 断言、不 odr-use；coordinator/plan/producer API 有编译期断言与运行时用例。
 - RTTI 探针：`cyberverse_resource_rtti_free_probe` 以 `-fno-rtti` 编译公共头（OBJECT 目标，不链接）。

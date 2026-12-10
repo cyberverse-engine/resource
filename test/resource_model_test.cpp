@@ -2,7 +2,7 @@
  * @file resource_model_test.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Contract tests for the resource data model API
- * @version 0.7
+ * @version 0.8
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <initializer_list>
 #include <memory>
 #include <ranges>
 #include <span>
@@ -305,20 +306,23 @@ public:
 }
 
 /** @brief Build a minimal recipe description for manager import tests. */
-[[nodiscard]] inline res_desc::recipe make_recipe(std::string uri_text,
-                                                  cyberverse::resource::kind kind,
-                                                  std::vector<res_desc::recipe_dependency> dependencies = {},
-                                                  std::string producer_id = "mesh.decode") {
+[[nodiscard]] inline res_desc::recipe
+make_recipe(std::string uri,
+            std::initializer_list<std::pair<std::string_view, std::string_view>> dependencies = {},
+            std::string producer_id = "mesh.decode") {
+  std::unordered_map<std::string, res_desc::recipe_dependency> dependency_map;
+  for (const auto& [name, dependency_uri] : dependencies) {
+    dependency_map.emplace(std::string{ name }, res_desc::recipe_dependency{ .uri = std::string{ dependency_uri } });
+  }
   return res_desc::recipe{
-    .uri_text = std::move(uri_text),
-    .kind = kind,
+    .uri = std::move(uri),
     .role = res_desc::recipe_role::intermediate,
-    .dependencies = std::move(dependencies),
+    .dependencies = std::move(dependency_map),
     .producer =
         res_desc::producer{
             .id = std::move(producer_id),
             .version = 1,
-            .params = res_desc::producer_params{},
+            .params = std::nullopt,
         },
   };
 }
@@ -522,24 +526,20 @@ static_assert(std::is_move_constructible_v<res_desc::recipe>);
 static_assert(std::is_same_v<std::underlying_type_t<res_desc::recipe_role>, std::uint8_t>);
 static_assert(static_cast<std::uint8_t>(res_desc::recipe_role::intermediate) == 0);
 static_assert(static_cast<std::uint8_t>(res_desc::recipe_role::terminal) == 1);
-static_assert(
-    std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe>().uri_text)>, std::string>);
-static_assert(std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe>().kind)>, kind>);
+static_assert(std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe>().uri)>, std::string>);
 static_assert(
     std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe>().role)>, res_desc::recipe_role>);
 static_assert(std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe>().dependencies)>,
-                             std::vector<res_desc::recipe_dependency>>);
+                             std::optional<std::unordered_map<std::string, res_desc::recipe_dependency>>>);
+static_assert(std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::producer>().params)>,
+                             std::optional<res_desc::producer_params>>);
 static_assert(
     std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe>().producer)>, res_desc::producer>);
-static_assert(
-    std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe_dependency>().name)>, std::string>);
 static_assert(
     std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::recipe_dependency>().uri)>, std::string>);
 static_assert(std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::producer>().id)>, std::string>);
 static_assert(
     std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::producer>().version)>, std::uint32_t>);
-static_assert(std::is_same_v<std::remove_reference_t<decltype(std::declval<res_desc::producer>().params)>,
-                             res_desc::producer_params>);
 static_assert(std::is_default_constructible_v<res_desc::producer_params>);
 static_assert(std::is_copy_constructible_v<res_desc::producer_params>);
 static_assert(std::is_nothrow_move_constructible_v<res_desc::producer_params>);
@@ -1141,21 +1141,19 @@ TEST_CASE("recipe_graph rejects cycles and keeps named adjacency symmetric", "[r
 }
 
 TEST_CASE("desc::recipe carries producer and named dependencies", "[resource][model]") {
-  res_desc::recipe desc;
-  REQUIRE(desc.uri_text.empty());
-  REQUIRE(desc.kind == kind::undefined);
+  res_desc::recipe desc{};
+  REQUIRE(desc.uri.empty());
   REQUIRE(desc.role == res_desc::recipe_role::intermediate);
-  REQUIRE(desc.dependencies.empty());
+  REQUIRE_FALSE(desc.dependencies.has_value());
   REQUIRE(desc.producer.id.empty());
-  REQUIRE(desc.producer.version == 1);
-  REQUIRE(desc.producer.params.empty());
+  REQUIRE(desc.producer.version == 0);
+  REQUIRE_FALSE(desc.producer.params.has_value());
 
-  desc.uri_text = "@mesh/cyberverse-engine/desc_mesh";
-  desc.kind = kind::mesh;
+  desc.uri = "@mesh/cyberverse-engine/desc_mesh";
   desc.role = res_desc::recipe_role::terminal;
-  desc.dependencies = {
-    res_desc::recipe_dependency{ .name = "albedo", .uri = "@texture/cyberverse-engine/desc_albedo" },
-    res_desc::recipe_dependency{ .name = "normal", .uri = "@texture/cyberverse-engine/desc_normal" },
+  desc.dependencies = std::unordered_map<std::string, res_desc::recipe_dependency>{
+    { "albedo", res_desc::recipe_dependency{ .uri = "@texture/cyberverse-engine/desc_albedo" } },
+    { "normal", res_desc::recipe_dependency{ .uri = "@texture/cyberverse-engine/desc_normal" } },
   };
   desc.producer.id = "mesh.decode";
   desc.producer.version = 3;
@@ -1163,28 +1161,30 @@ TEST_CASE("desc::recipe carries producer and named dependencies", "[resource][mo
       res_desc::producer_params{ resource_model_test::producer_params_stub{ .format = 7, .label = "srgb" } };
 
   const res_desc::recipe copy = desc;
-  REQUIRE(copy.uri_text == desc.uri_text);
-  REQUIRE(copy.kind == kind::mesh);
+  REQUIRE(copy.uri == desc.uri);
   REQUIRE(copy.role == res_desc::recipe_role::terminal);
-  REQUIRE(copy.dependencies.size() == 2);
-  REQUIRE(copy.dependencies[0].name == "albedo");
+  REQUIRE(copy.dependencies.has_value());
+  REQUIRE(copy.dependencies->size() == 2);
+  REQUIRE(copy.dependencies->at("albedo").uri == "@texture/cyberverse-engine/desc_albedo");
   REQUIRE(copy.producer.id == desc.producer.id);
   REQUIRE(copy.producer.version == 3);
-  REQUIRE_FALSE(copy.producer.params.empty());
-  REQUIRE(copy.producer.params.as<resource_model_test::producer_params_stub>()->format == 7);
-  REQUIRE(copy.producer.params.as<resource_model_test::producer_params_stub>()->label == "srgb");
+  REQUIRE(copy.producer.params.has_value());
+  REQUIRE_FALSE(copy.producer.params->empty());
+  REQUIRE(copy.producer.params->as<resource_model_test::producer_params_stub>()->format == 7);
+  REQUIRE(copy.producer.params->as<resource_model_test::producer_params_stub>()->label == "srgb");
 
   const res_desc::recipe designated{
-    .uri_text = "@texture/cyberverse-engine/desc_texture",
-    .kind = kind::texture,
+    .uri = "@texture/cyberverse-engine/desc_texture",
     .role = res_desc::recipe_role::terminal,
-    .dependencies = { res_desc::recipe_dependency{ .name = "source",
-                                                   .uri = "@texture/cyberverse-engine/desc_source" } },
-    .producer = res_desc::producer{ .id = "texture.decode", .version = 2, .params = res_desc::producer_params{} },
+    .dependencies =
+        std::unordered_map<std::string, res_desc::recipe_dependency>{
+            { "source", res_desc::recipe_dependency{ .uri = "@texture/cyberverse-engine/desc_source" } },
+        },
+    .producer = res_desc::producer{ .id = "texture.decode", .version = 2, .params = std::nullopt },
   };
-  REQUIRE(designated.kind == kind::texture);
-  REQUIRE(designated.dependencies.size() == 1);
-  REQUIRE(designated.dependencies[0].name == "source");
+  REQUIRE(designated.dependencies.has_value());
+  REQUIRE(designated.dependencies->size() == 1);
+  REQUIRE(designated.dependencies->at("source").uri == "@texture/cyberverse-engine/desc_source");
 
   REQUIRE(to_string(res_desc::recipe_role::intermediate) == "intermediate");
   REQUIRE(to_string(res_desc::recipe_role::terminal) == "terminal");
@@ -1269,7 +1269,8 @@ TEST_CASE("recipe_definition normalizes named dependencies", "[resource][model]"
   REQUIRE(definition.producer() == &resource_model_test::test_producer());
   REQUIRE(definition.producer_desc().id == "mesh.decode");
   REQUIRE(definition.producer_desc().version == 2);
-  REQUIRE(definition.producer_desc().params.as<resource_model_test::producer_params_stub>()->format == 11);
+  REQUIRE(definition.producer_desc().params.has_value());
+  REQUIRE(definition.producer_desc().params->as<resource_model_test::producer_params_stub>()->format == 11);
 
   const recipe_definition copy = definition;
   REQUIRE(copy.uri() == target_uri);
@@ -1628,7 +1629,7 @@ TEST_CASE("manager acquire does not reload a published asset", "[resource][model
 
   const std::string text = "@mesh/cyberverse-engine/acquire_published";
   const uri target = must_make_uri(text);
-  res_desc::recipe desc = resource_model_test::make_recipe(text, kind::mesh);
+  res_desc::recipe desc = resource_model_test::make_recipe(text);
 
   auto update = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
   REQUIRE(update.is_attached());
@@ -1672,7 +1673,7 @@ TEST_CASE("manager acquire defers behind an in-flight recipe update", "[resource
 
   const std::string text = "@mesh/cyberverse-engine/acquire_deferred";
   const uri target = must_make_uri(text);
-  res_desc::recipe desc = resource_model_test::make_recipe(text, kind::mesh);
+  res_desc::recipe desc = resource_model_test::make_recipe(text);
 
   auto update = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
   REQUIRE(update.is_attached());
@@ -1708,7 +1709,7 @@ TEST_CASE("manager acquire cancellation is reported through the handle", "[resou
   manager owner{ std::move(producers) };
 
   const std::string text = "@mesh/cyberverse-engine/acquire_cancelled";
-  res_desc::recipe desc = resource_model_test::make_recipe(text, kind::mesh);
+  res_desc::recipe desc = resource_model_test::make_recipe(text);
 
   auto update = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
   REQUIRE(update.is_attached());
@@ -1963,35 +1964,60 @@ TEST_CASE("manager spawn_upsert_recipe reports prebuild errors through handles",
   REQUIRE(empty.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE(empty.value().has_value());
 
-  res_desc::recipe invalid_uri = resource_model_test::make_recipe("not-a-uri", kind::mesh);
+  res_desc::recipe invalid_uri = resource_model_test::make_recipe("not-a-uri");
   auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &invalid_uri, 1 });
   REQUIRE(handle.is_attached());
   REQUIRE(observed_terminal(handle));
   REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
 
-  res_desc::recipe wrong_kind = resource_model_test::make_recipe(mesh_text, kind::texture);
-  handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &wrong_kind, 1 });
-  REQUIRE(observed_terminal(handle));
-  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
-  REQUIRE_FALSE(handle.value().has_value());
-  REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
-
-  res_desc::recipe unknown_producer = resource_model_test::make_recipe(mesh_text, kind::mesh, {}, "not.registered");
+  res_desc::recipe unknown_producer = resource_model_test::make_recipe(mesh_text, {}, "not.registered");
   handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &unknown_producer, 1 });
   REQUIRE(observed_terminal(handle));
   REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::no_such_file_or_directory));
 
-  res_desc::recipe duplicate_dependency =
+  res_desc::recipe empty_dependency_name = resource_model_test::make_recipe(
+      mesh_text, { { "", "@texture/cyberverse-engine/spawn_missing" } }, "mesh.decode");
+  handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &empty_dependency_name, 1 });
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
+  REQUIRE_FALSE(handle.value().has_value());
+  REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
+
+  res_desc::recipe invalid_dependency_uri =
+      resource_model_test::make_recipe(mesh_text, { { "input", "not-a-uri" } }, "mesh.decode");
+  handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &invalid_dependency_uri, 1 });
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
+  REQUIRE_FALSE(handle.value().has_value());
+
+  res_desc::recipe empty_producer_id = resource_model_test::make_recipe(mesh_text, {}, "");
+  handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &empty_producer_id, 1 });
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
+  REQUIRE_FALSE(handle.value().has_value());
+  REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
+
+  res_desc::recipe duplicate_dependency_uri =
       resource_model_test::make_recipe(mesh_text,
-                                       kind::mesh,
-                                       { { "input", "@texture/cyberverse-engine/spawn_missing" },
-                                         { "input", "@texture/cyberverse-engine/spawn_missing" } },
+                                       { { "first", "@texture/cyberverse-engine/spawn_missing" },
+                                         { "second", "@texture/cyberverse-engine/spawn_missing" } },
                                        "mesh.decode");
-  CHECK_THROWS_AS(owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &duplicate_dependency, 1 }),
-                  std::invalid_argument);
+  handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &duplicate_dependency_uri, 1 });
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
+  REQUIRE_FALSE(handle.value().has_value());
+  REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
+
+  res_desc::recipe duplicate_recipe = resource_model_test::make_recipe(mesh_text);
+  const std::array<res_desc::recipe, 2> duplicate_batch{ duplicate_recipe, duplicate_recipe };
+  handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ duplicate_batch });
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
+  REQUIRE_FALSE(handle.value().has_value());
+  REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
 
   {
     auto producers = resource_model_test::make_producer_map();
@@ -1999,7 +2025,7 @@ TEST_CASE("manager spawn_upsert_recipe reports prebuild errors through handles",
     failing->validation_result = false;
     producers["mesh.decode"] = std::move(failing);
     manager rejecting_owner{ std::move(producers) };
-    res_desc::recipe desc = resource_model_test::make_recipe(mesh_text, kind::mesh);
+    res_desc::recipe desc = resource_model_test::make_recipe(mesh_text);
     handle = rejecting_owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
     REQUIRE(observed_terminal(handle));
     REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
@@ -2013,7 +2039,7 @@ TEST_CASE("manager spawn_upsert_recipe reports prebuild errors through handles",
     throwing->throw_validate = true;
     producers["mesh.decode"] = std::move(throwing);
     manager throwing_owner{ std::move(producers) };
-    res_desc::recipe desc = resource_model_test::make_recipe(mesh_text, kind::mesh);
+    res_desc::recipe desc = resource_model_test::make_recipe(mesh_text);
     CHECK_THROWS_AS(throwing_owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 }),
                     std::runtime_error);
   }
@@ -2030,7 +2056,7 @@ TEST_CASE("manager binds source producer params at definition conversion", "[res
   manager owner{ std::move(producers) };
   const std::string source_text = "@mesh/cyberverse-engine/spawn_source_mesh";
 
-  res_desc::recipe source_desc = resource_model_test::make_recipe(source_text, kind::mesh);
+  res_desc::recipe source_desc = resource_model_test::make_recipe(source_text);
   source_desc.producer.version = 4;
   source_desc.producer.params =
       res_desc::producer_params::from_source(res_desc::recipe_format::json, R"({"format":9,"label":"decoded"})");
@@ -2048,7 +2074,7 @@ TEST_CASE("manager binds source producer params at definition conversion", "[res
 
   // Already-decoded parameters bypass the producer's decoding hook.
   const std::string decoded_text = "@mesh/cyberverse-engine/spawn_decoded_mesh";
-  res_desc::recipe decoded = resource_model_test::make_recipe(decoded_text, kind::mesh);
+  res_desc::recipe decoded = resource_model_test::make_recipe(decoded_text);
   decoded.producer.params = res_desc::producer_params{
     resource_model_test::producer_params_stub{ .format = 3, .label = "typed" },
   };
@@ -2068,7 +2094,7 @@ TEST_CASE("manager reports producer param decode errors through handles", "[reso
   manager owner{ std::move(producers) };
   const std::string mesh_text = "@mesh/cyberverse-engine/spawn_source_error";
 
-  res_desc::recipe source_desc = resource_model_test::make_recipe(mesh_text, kind::mesh);
+  res_desc::recipe source_desc = resource_model_test::make_recipe(mesh_text);
   source_desc.producer.params =
       res_desc::producer_params::from_source(res_desc::recipe_format::json, R"({"bad":true})");
 
@@ -2099,7 +2125,7 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
   const std::string missing_text = "@texture/cyberverse-engine/spawn_graph_missing";
 
   res_desc::recipe missing_dependency =
-      resource_model_test::make_recipe(mesh_text, kind::mesh, { { "input", missing_text } }, "mesh.decode");
+      resource_model_test::make_recipe(mesh_text, { { "input", missing_text } }, "mesh.decode");
   auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &missing_dependency, 1 });
   REQUIRE(observed_terminal(handle));
   REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
@@ -2107,17 +2133,15 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::no_such_file_or_directory));
 
   res_desc::recipe self_dependency =
-      resource_model_test::make_recipe(mesh_text, kind::mesh, { { "self", mesh_text } }, "mesh.decode");
+      resource_model_test::make_recipe(mesh_text, { { "self", mesh_text } }, "mesh.decode");
   handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &self_dependency, 1 });
   REQUIRE(observed_terminal(handle));
   REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
 
-  res_desc::recipe first =
-      resource_model_test::make_recipe(mesh_text, kind::mesh, { { "texture", texture_text } }, "mesh.decode");
-  res_desc::recipe second =
-      resource_model_test::make_recipe(texture_text, kind::texture, { { "mesh", mesh_text } }, "texture.decode");
+  res_desc::recipe first = resource_model_test::make_recipe(mesh_text, { { "texture", texture_text } }, "mesh.decode");
+  res_desc::recipe second = resource_model_test::make_recipe(texture_text, { { "mesh", mesh_text } }, "texture.decode");
   const std::array<res_desc::recipe, 2> cycle{ first, second };
   handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ cycle });
   REQUIRE(observed_terminal(handle));
@@ -2129,9 +2153,8 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
   // asynchronous stdexec task. Waiting observes the completion callback and
   // the graph commit performed by on_job_finished().
   resource_model_test::ensure_default_scheduler();
-  res_desc::recipe texture = resource_model_test::make_recipe(texture_text, kind::texture, {}, "texture.decode");
-  res_desc::recipe mesh =
-      resource_model_test::make_recipe(mesh_text, kind::mesh, { { "texture", texture_text } }, "mesh.decode");
+  res_desc::recipe texture = resource_model_test::make_recipe(texture_text, {}, "texture.decode");
+  res_desc::recipe mesh = resource_model_test::make_recipe(mesh_text, { { "texture", texture_text } }, "mesh.decode");
   const std::array<res_desc::recipe, 2> valid_batch{ mesh, texture };
   handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ valid_batch });
   REQUIRE(handle.is_attached());
@@ -2146,7 +2169,7 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
   // A subsequent request that depends on the committed mesh proves that the
   // asynchronous completion path committed the first batch to the graph.
   res_desc::recipe dependent = resource_model_test::make_recipe(
-      "@mesh/cyberverse-engine/spawn_graph_dependent", kind::mesh, { { "mesh", mesh_text } }, "mesh.decode");
+      "@mesh/cyberverse-engine/spawn_graph_dependent", { { "mesh", mesh_text } }, "mesh.decode");
   handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &dependent, 1 });
   REQUIRE(handle.is_attached());
   REQUIRE(handle.wait());
@@ -2390,7 +2413,7 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
     manager owner{ std::move(producers) };
     resource_model_test::ensure_default_scheduler();
 
-    res_desc::recipe desc = resource_model_test::make_recipe(null_text, kind::mesh);
+    res_desc::recipe desc = resource_model_test::make_recipe(null_text);
     auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
     REQUIRE(handle.wait());
     REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
@@ -2408,7 +2431,7 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
     manager owner{ std::move(producers) };
     resource_model_test::ensure_default_scheduler();
 
-    res_desc::recipe desc = resource_model_test::make_recipe(throw_text, kind::mesh);
+    res_desc::recipe desc = resource_model_test::make_recipe(throw_text);
     auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
     REQUIRE(handle.wait());
     REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
@@ -2425,7 +2448,7 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
     manager owner{ std::move(producers) };
     resource_model_test::ensure_default_scheduler();
 
-    res_desc::recipe desc = resource_model_test::make_recipe("@mesh/cyberverse-engine/execute_wrong_kind", kind::mesh);
+    res_desc::recipe desc = resource_model_test::make_recipe("@mesh/cyberverse-engine/execute_wrong_kind");
     auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
     REQUIRE(handle.wait());
     REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
@@ -2440,7 +2463,7 @@ TEST_CASE("manager load reports wave progress through the handle", "[resource][m
   manager owner{ resource_model_test::make_producer_map() };
   resource_model_test::ensure_default_scheduler();
 
-  res_desc::recipe desc = resource_model_test::make_recipe("@mesh/cyberverse-engine/progress_target", kind::mesh);
+  res_desc::recipe desc = resource_model_test::make_recipe("@mesh/cyberverse-engine/progress_target");
   auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
   REQUIRE(handle.is_attached());
   REQUIRE(handle.wait());
@@ -2460,7 +2483,7 @@ TEST_CASE("manager load cancellation leaves the graph and generation unchanged",
   resource_model_test::ensure_default_scheduler();
 
   const std::string text = "@mesh/cyberverse-engine/cancel_target";
-  res_desc::recipe desc = resource_model_test::make_recipe(text, kind::mesh);
+  res_desc::recipe desc = resource_model_test::make_recipe(text);
   auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
   REQUIRE(handle.is_attached());
 
@@ -2488,7 +2511,7 @@ TEST_CASE("manager destruction cancels and joins an in-flight load", "[resource]
     manager owner{ std::move(producers) };
     resource_model_test::ensure_default_scheduler();
 
-    res_desc::recipe desc = resource_model_test::make_recipe("@mesh/cyberverse-engine/destroy_target", kind::mesh);
+    res_desc::recipe desc = resource_model_test::make_recipe("@mesh/cyberverse-engine/destroy_target");
     auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
     REQUIRE(handle.is_attached());
     while (!started->load()) {
@@ -2515,9 +2538,9 @@ TEST_CASE("manager defers a dependent request behind an active provider", "[reso
 
   const std::string provider_text = "@mesh/cyberverse-engine/deferred_provider";
   const std::string dependent_text = "@mesh/cyberverse-engine/deferred_dependent";
-  res_desc::recipe provider = resource_model_test::make_recipe(provider_text, kind::mesh, {}, "gate.decode");
+  res_desc::recipe provider = resource_model_test::make_recipe(provider_text, {}, "gate.decode");
   res_desc::recipe dependent =
-      resource_model_test::make_recipe(dependent_text, kind::mesh, { { "provider", provider_text } }, "record.decode");
+      resource_model_test::make_recipe(dependent_text, { { "provider", provider_text } }, "record.decode");
 
   auto provider_handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &provider, 1 });
   REQUIRE(resource_model_test::wait_for_flag(gate_started));
@@ -2556,9 +2579,9 @@ TEST_CASE("manager fails a deferred dependent after its provider is cancelled", 
 
   const std::string provider_text = "@mesh/cyberverse-engine/cancelled_provider";
   const std::string dependent_text = "@mesh/cyberverse-engine/cancelled_dependent";
-  res_desc::recipe provider = resource_model_test::make_recipe(provider_text, kind::mesh, {}, "gate.decode");
+  res_desc::recipe provider = resource_model_test::make_recipe(provider_text, {}, "gate.decode");
   res_desc::recipe dependent =
-      resource_model_test::make_recipe(dependent_text, kind::mesh, { { "provider", provider_text } }, "record.decode");
+      resource_model_test::make_recipe(dependent_text, { { "provider", provider_text } }, "record.decode");
 
   auto provider_handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &provider, 1 });
   REQUIRE(resource_model_test::wait_for_flag(gate_started));
@@ -2590,8 +2613,8 @@ TEST_CASE("manager defers a conflicting same-target request and retries it", "[r
   resource_model_test::ensure_default_scheduler();
 
   const std::string target_text = "@mesh/cyberverse-engine/conflicting_target";
-  res_desc::recipe first = resource_model_test::make_recipe(target_text, kind::mesh, {}, "gate.decode");
-  res_desc::recipe second = resource_model_test::make_recipe(target_text, kind::mesh, {}, "record.decode");
+  res_desc::recipe first = resource_model_test::make_recipe(target_text, {}, "gate.decode");
+  res_desc::recipe second = resource_model_test::make_recipe(target_text, {}, "record.decode");
 
   auto first_handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &first, 1 });
   REQUIRE(resource_model_test::wait_for_flag(gate_started));
@@ -2621,8 +2644,8 @@ TEST_CASE("manager admits an independent request while another job is active", "
 
   const std::string blocked_text = "@mesh/cyberverse-engine/concurrent_blocked";
   const std::string independent_text = "@mesh/cyberverse-engine/concurrent_independent";
-  res_desc::recipe blocked = resource_model_test::make_recipe(blocked_text, kind::mesh, {}, "gate.decode");
-  res_desc::recipe independent = resource_model_test::make_recipe(independent_text, kind::mesh, {}, "record.decode");
+  res_desc::recipe blocked = resource_model_test::make_recipe(blocked_text, {}, "gate.decode");
+  res_desc::recipe independent = resource_model_test::make_recipe(independent_text, {}, "record.decode");
 
   auto blocked_handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &blocked, 1 });
   REQUIRE(resource_model_test::wait_for_flag(gate_started));
@@ -2650,9 +2673,9 @@ TEST_CASE("manager discards successful earlier waves when a later wave fails", "
 
   const std::string upstream_text = "@mesh/cyberverse-engine/partial_upstream";
   const std::string failing_text = "@texture/cyberverse-engine/partial_failure";
-  res_desc::recipe upstream = resource_model_test::make_recipe(upstream_text, kind::mesh, {}, "mesh.decode");
+  res_desc::recipe upstream = resource_model_test::make_recipe(upstream_text, {}, "mesh.decode");
   res_desc::recipe failing =
-      resource_model_test::make_recipe(failing_text, kind::texture, { { "mesh", upstream_text } }, "texture.decode");
+      resource_model_test::make_recipe(failing_text, { { "mesh", upstream_text } }, "texture.decode");
   const std::array<res_desc::recipe, 2> batch{ upstream, failing };
 
   auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ batch });
@@ -2682,9 +2705,9 @@ TEST_CASE("manager destruction cancels active jobs and pending dependents", "[re
 
     const std::string provider_text = "@mesh/cyberverse-engine/destroy_pending_provider";
     const std::string dependent_text = "@mesh/cyberverse-engine/destroy_pending_dependent";
-    res_desc::recipe provider = resource_model_test::make_recipe(provider_text, kind::mesh, {}, "gate.decode");
-    res_desc::recipe dependent = resource_model_test::make_recipe(
-        dependent_text, kind::mesh, { { "provider", provider_text } }, "record.decode");
+    res_desc::recipe provider = resource_model_test::make_recipe(provider_text, {}, "gate.decode");
+    res_desc::recipe dependent =
+        resource_model_test::make_recipe(dependent_text, { { "provider", provider_text } }, "record.decode");
 
     provider_handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &provider, 1 });
     REQUIRE(resource_model_test::wait_for_flag(gate_started));
@@ -2721,9 +2744,9 @@ TEST_CASE("manager skips dispatching a cancelled deferred request", "[resource][
 
   const std::string provider_text = "@mesh/cyberverse-engine/cancel_deferred_provider";
   const std::string dependent_text = "@mesh/cyberverse-engine/cancel_deferred_dependent";
-  res_desc::recipe provider = resource_model_test::make_recipe(provider_text, kind::mesh, {}, "gate.decode");
-  res_desc::recipe dependent_desc = resource_model_test::make_recipe(
-      dependent_text, kind::mesh, { { "provider", provider_text } }, "dependent.decode");
+  res_desc::recipe provider = resource_model_test::make_recipe(provider_text, {}, "gate.decode");
+  res_desc::recipe dependent_desc =
+      resource_model_test::make_recipe(dependent_text, { { "provider", provider_text } }, "dependent.decode");
 
   auto provider_handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &provider, 1 });
   REQUIRE(resource_model_test::wait_for_flag(gate_started));
