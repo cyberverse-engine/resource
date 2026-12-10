@@ -2,7 +2,7 @@
  * @file load_coordinator.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Internal recipe-load scheduling and commit coordinator
- * @version 0.3
+ * @version 0.4
  * @date 2026-12-09
  *
  * @copyright Copyright (c) 2026
@@ -35,17 +35,18 @@ namespace detail {
 /**
  * @brief Coordinates recipe-load admission, graph validation, and commit.
  *
- * The coordinator is owned by manager. It receives public recipe updates as
- * `load_request` values, queues them, validates the resulting graph when a
- * request reaches the front of the queue, and keeps the request active until
- * its execution result is reported.
+ * The coordinator is owned by manager. It receives recipe updates and
+ * acquire requests as `load_request` values, queues them, validates the
+ * resulting plan when a request reaches the front of the queue, and keeps the
+ * request active until its execution result is reported.
  *
  * Execution:
  * - `spawn_load()` queues a request and immediately calls `pump()`;
  * - `pump()` derives a validated load plan and claims, then admits every
  *   non-conflicting request;
- * - a request whose dependency may be supplied by an active/pending request is
- *   deferred and retried after a commit;
+ * - an update request whose dependency, or an acquire request whose target,
+ *   may be supplied by an active/pending update is deferred and retried after a
+ *   commit;
  * - every admitted request becomes one `detail::load_job` in the active
  *   registry; the job owns the plan, claims, result, and completion state, and
  *   `on_job_finished()` commits from that job instead of from loose fields;
@@ -56,9 +57,11 @@ namespace detail {
  *   because a manager may be constructed before the global scheduler is
  *   initialized), so the coordinator owns and joins every submitted job instead
  *   of relying on the global scheduler's lifetime;
- * - `on_job_finished()` commits the validated graph update and publishes
- *   produced values on success; failure leaves state unchanged except for
- *   errors after graph mutation, which still need a rollback TODO.
+ * - `on_job_finished()` commits the validated operation on success: an update
+ *   merges its plan subgraph, while an acquire only publishes its produced
+ *   values (the acquire plan mirrors the already-committed graph). Failure
+ *   leaves state unchanged except for errors after graph mutation, which still
+ *   need a rollback TODO.
  *
  * Completion handles are typed as
  * `runtime::execution::handle<std::expected<void, std::error_code>>`.
@@ -124,12 +127,14 @@ public:
    *
    * The request is assigned the next submission sequence, appended to the
    * pending queue, and `pump()` is called after the registry lock is released.
-   * A graph validation error completes the returned handle with
+   * A plan-derivation error completes the returned handle with
    * `std::unexpected(error)` and removes the request. A valid request becomes
    * active and is spawned into the coordinator-owned job scope. A request that
    * arrives while the coordinator is shutting down completes with
    * `operation_canceled` without being queued.
-   * Scheduler submission errors complete the handle with that error.
+   * Scheduler submission errors complete the handle with that error. Update and
+   * acquire requests are supported; reload requests still complete with
+   * `operation_not_supported`.
    *
    * @param request Loading intent
    * @return Attached observer for the request's expected result
@@ -143,10 +148,11 @@ public:
    *
    * The pending queue is scanned repeatedly. Invalid requests complete their
    * handles with the derivation error and are discarded. Requests whose plans
-   * conflict or depend on an active/pending provider stay pending; all other
-   * requests become active and are spawned into the job scope while the
-   * coordinator mutex is held, so admission cannot race scope closure. A later
-   * commit or failure retries deferred requests.
+   * conflict, whose update dependency is still missing, or whose acquire target
+   * may be defined by an active/pending update stay pending; all other requests
+   * become active and are spawned into the job scope while the coordinator
+   * mutex is held, so admission cannot race scope closure. A later commit or
+   * failure retries deferred requests.
    *
    * @note Graph validation is performed under the manager state shared lock,
    *       which is always acquired after the coordinator mutex.
@@ -157,10 +163,11 @@ public:
    * @brief Handle completion of an active request.
    *
    * The execution result is stored on the active job, which also records the
-   * lifecycle state. On success, the job's validated plan subgraph is committed
-   * under the state unique lock. On failure, the graph is unchanged. The
-   * returned expected result is written to the job's completion state and the
-   * next pending request is pumped.
+   * lifecycle state. On success, an update commits its validated plan subgraph
+   * and an acquire publishes only its produced values, both under the state
+   * unique lock. On failure, the graph is unchanged. The returned expected
+   * result is written to the job's completion state and the next pending
+   * request is pumped.
    *
    * Never throws: it is the terminal receiver callback of the job task, and an
    * exception would unwind into stdexec. Internal failures (including

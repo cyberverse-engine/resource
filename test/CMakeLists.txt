@@ -10,15 +10,29 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Catch2)
 
-# The URI identity layer, data model, manager recipe loading, wavefront
-# producer execution, publication/generation, cancellation, and progress are
-# covered by the tests below.
-add_executable(
-  cyberverse_resource_tests
+# The URI identity layer, data model, typed description decoder, JSON importer,
+# manager recipe loading, wavefront producer execution,
+# publication/generation, cancellation, and progress are covered by the tests
+# below. Decoder/importer sources are added only when their optional targets
+# are enabled.
+set(CYBERVERSE_RESOURCE_TEST_SOURCES
   kind_test.cpp
   load_executor_test.cpp
   resource_model_test.cpp
   uri_test.cpp
+)
+
+if(CYBERVERSE_RESOURCE_WITH_FORMAT_DECODER)
+  list(APPEND CYBERVERSE_RESOURCE_TEST_SOURCES format_decoder_test.cpp)
+endif()
+
+if(CYBERVERSE_RESOURCE_WITH_JSON)
+  list(APPEND CYBERVERSE_RESOURCE_TEST_SOURCES recipe_json_test.cpp resource_flow_test.cpp)
+endif()
+
+add_executable(
+  cyberverse_resource_tests
+  ${CYBERVERSE_RESOURCE_TEST_SOURCES}
 )
 target_link_libraries(
   cyberverse_resource_tests
@@ -26,6 +40,14 @@ target_link_libraries(
   cyberverse::resource::static_lib
   Catch2::Catch2WithMain
 )
+
+if(CYBERVERSE_RESOURCE_WITH_FORMAT_DECODER)
+  target_link_libraries(cyberverse_resource_tests PRIVATE cyberverse::resource::format_decoder)
+endif()
+
+if(CYBERVERSE_RESOURCE_WITH_JSON)
+  target_link_libraries(cyberverse_resource_tests PRIVATE cyberverse::resource::recipe_json)
+endif()
 
 # The data model must not require RTTI: asset_data::cast() is a kind tag check,
 # not a dynamic_cast. Build a compile-only OBJECT library with RTTI disabled so

@@ -2,7 +2,7 @@
  * @file rtti_free_compile.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Compile-only probe that the public resource data model needs no RTTI
- * @version 0.3
+ * @version 0.4
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -52,11 +52,15 @@ namespace rtti_free_probe {
       cyberverse::resource::create_kind::manual, 0, mesh_impl{ .vertex_count = 1 });
 
   const auto* typed = object->cast<cyberverse::resource::kind::mesh>();
-  using params_type = cyberverse::resource::recipe_desc::producer_type::params_type;
+  using params_type = cyberverse::resource::desc::producer_params;
   params_type params{ params_impl{ .format = 3 } };
   const params_type copy = params;
   const auto* decoded = copy.as<params_impl>();
-  return (typed != nullptr ? typed->vertex_count : 0) + (decoded != nullptr ? decoded->format : 0);
+  const params_type source =
+      params_type::from_source(cyberverse::resource::desc::recipe_format::json, R"({"format":4})");
+  const bool source_ok = source.state() == params_type::value_state::source;
+  return (typed != nullptr ? typed->vertex_count : 0) + (decoded != nullptr ? decoded->format : 0) +
+         (source_ok ? 1 : 0);
 }
 
 } // namespace rtti_free_probe

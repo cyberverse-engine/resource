@@ -7,6 +7,18 @@
   `stdexec::task` in the public producer interface. resource does not reference
   `scope_handle`. Do not depend on render-core,
   Diligent, platform, UI, or GLM.
+
+- The core `cyberverse::resource::static_lib` remains Boost-free. Optional
+  description-format targets add Boost only for consumers that opt in:
+  `CYBERVERSE_RESOURCE_WITH_FORMAT_DECODER` (default `ON`) builds the
+  header-only `cyberverse::resource::format_decoder` target from
+  Boost.Describe headers; `CYBERVERSE_RESOURCE_WITH_JSON` (default `ON`)
+  builds `cyberverse::resource::format_json` and
+  `cyberverse::resource::recipe_json` from Boost.JSON. A consumer that includes
+  `desc/format_decoder.hpp` must link `format_decoder` and every enabled
+  format target. `find_package(Boost CONFIG COMPONENTS json)` resolves the
+  Boost headers and `Boost::json`; a core-only consumer can set both options
+  off.
 - Public headers live under `src/cyberverse/resource/` and use
   `cyberverse/resource/<name>.hpp`; `src/cyberverse/resource.hpp` is the
   umbrella. Add new public headers and sources to `HEADER_FILES` /
@@ -113,15 +125,24 @@
   exposes its URI, the two adjacency views, and an optional immutable
   `std::shared_ptr<const detail::recipe_definition>` through `definition()`.
   Nodes are non-copyable/non-movable.
-- `recipe_desc` (in `recipe_desc.hpp`) remains the only public recipe
-  description type; `producer_base` is the public producer interface. It
-  carries `uri_text`, an explicit output `kind`, `recipe_role` (still an
-  independent public type), named text `dependencies`, and nested
-  `producer_type`/`dependency_type`/`params_type`. The nested `params_type` is
-  a type-erased `shared_ptr<const void>` holder with no RTTI; a producer
-  validates its concrete type. The descriptor performs no parsing, validation,
-  or normalization, and it is copyable. JSON adapters must use the producer
-  registry's parameter loader rather than a generic params codec.
+- `desc::recipe` (in `desc/recipe.hpp`) is the only public recipe description
+  type; `producer_base` is the public producer interface. `desc::recipe` carries
+  `uri_text`, an explicit output `kind`, `desc::recipe_role`, named
+  `std::vector<desc::recipe_dependency>`, and `desc::producer`.
+  `desc::producer` carries `id`, `version`, and `desc::producer_params`.
+  `desc::producer_params` has three states (`empty`, `decoded`, `source`):
+  decoded is a producer-owned immutable `shared_ptr<const void>` value, while
+  source is an unparsed, self-contained text fragment plus a
+  `desc::recipe_format` tag. Source format/text are private; only `state()` is
+  public, adapters create source values with `from_source(format, text)`, and
+  typed decoding goes through `desc::params_decoder<T>` in
+  `desc/format_decoder.hpp`. Source values are bound through the resolved
+  producer's `load_params()` during definition conversion, so wire adapters
+  never resolve producers. The descriptor performs no parsing, validation, or
+  normalization, and it is copyable. `from_source("")` is the empty state.
+  `recipe_role`, `recipe_dependency`, `producer`, `producer_params`, and
+  `recipe` are namespace-level types in `cyberverse::resource::desc`; they are
+  no longer nested in a descriptor.
 - `detail::recipe_definition` (in `detail/recipe_definition.hpp`) is the
   immutable internal content of one recipe: `uri`, explicit output `kind`,
   `role`, named dependencies sorted by exact URI text, a non-owning resolved
@@ -132,31 +153,34 @@
   duplicates are rejected instead of silently deduplicated. It stores no
   source, priority, hash, or fingerprint. It is copyable and shared through
   `std::shared_ptr<const recipe_definition>`; `manager::spawn_upsert_recipe`
-  owns the `recipe_desc` -> definition conversion before submitting the request.
+  owns the `desc::recipe` -> definition conversion before submitting the request.
 - `detail::load_plan` (in `detail/load_plan.hpp`) is the immutable, move-only
   execution snapshot for one loading operation:
   - it owns `std::unique_ptr<const detail::recipe_graph>`;
   - `dirty_nodes()` is the recompute set, `load_nodes()` is the full produced
     set, `materialized_inputs()` pins read-only dependency
     `std::shared_ptr<asset_data>` values, and `load_order()` is dependency-first;
-  - **every subgraph node must carry a complete definition**, because commit
-    applies the whole subgraph; the constructor validates definition URI,
+  - **every subgraph node must carry a complete definition**, because an update
+    commit applies the whole subgraph and both operations need the definitions
+    to execute; the constructor validates definition URI,
     output kind, producer id, named dependency/adjacency match, input coverage,
     and order, and throws `std::invalid_argument` on inconsistency;
   - the whole plan is one atomic failure domain; the graph-to-plan builder,
     wavefront runtime execution (`detail/load_executor`), and success-gated
     commit are implemented.
-- Load API (`load_coordinator` is manager-owned; queueing, graph validation,
+- Load API (`load_coordinator` is manager-owned; queueing, plan validation,
   claims-based admission, wavefront producer execution, success-gated graph
-  commit, cancellation, and progress are implemented; the
-  `manager::acquire` background load is still a placeholder):
+  commit, cancellation, and progress are implemented for update and acquire
+  requests):
   - `load_request` (`detail/load_request.hpp`): lightweight intent with
-    `load_request_kind`, update `definitions`, reload `reload_targets`, and
-    `submission_sequence`. It must not hold a subgraph, plan, claims, or pinned
-    asset data; claims are derived when the coordinator considers activation.
+    `load_request_kind` (`update`/`reload`/`acquire`), update `definitions`,
+    acquire/reload `targets`, and `submission_sequence`. It must not hold a
+    subgraph, plan, claims, or pinned asset data; claims are derived when the
+    coordinator considers activation. `reload` is still rejected with
+    `operation_not_supported`.
   - `load_claims` (`detail/load_claims.hpp`/`.cpp`): `reads`/`writes` sets and
     implemented `conflicts_with`; `writes` conservatively covers the whole plan
-    subgraph because commit applies it directly. `pump()` derives claims for
+    subgraph because an update commit applies it directly. `pump()` derives claims for
     every candidate plan and defers a request that conflicts with any active
     job; multiple non-conflicting jobs may run at once.
   - `load_job`/`load_result` (`detail/load_job.hpp`): the coordinator's active
@@ -171,10 +195,12 @@
   - `load_coordinator` (`detail/load_coordinator.hpp`/`.cpp`): manager-owned
     queue/validation/commit coordinator. `spawn_load(load_request)` creates a
     typed `handle<std::expected<void, std::error_code>>`, assigns a sequence,
-    queues the request, and calls `pump()`. `pump()` validates the final graph
-    under the state shared lock (duplicate targets, missing dependencies, and
-    cycles), derives claims, and admits every non-conflicting request; a
-    request whose provider is still pending/active is deferred. Each admitted
+    queues the request, and calls `pump()`. `pump()` derives the plan under the
+    state shared lock (update: duplicate targets/missing dependencies/cycles;
+    acquire: missing targets and their forward closure), derives claims, and
+    admits every non-conflicting request; a request whose update dependency or
+    acquire target may still be supplied by an active/pending update is
+    deferred. Each admitted
     job is submitted through the coordinator's `runtime::execution::task_scope`
     while the coordinator mutex is held, so admission and scope closure cannot
     interleave; the submission starts on the pool and the scope joins it;
@@ -187,8 +213,10 @@
     the coordinator's error-code contract); the scope
     keeps the pool handle and is drained by `scheduler::close()` as well. The job runs
     `detail::async_evaluate_plan`, then `on_job_finished()` commits the
-    validated update under the state unique lock on success or leaves the graph
-    unchanged on failure. `on_job_finished()` is `noexcept`; allocation failures
+    validated operation under the state unique lock on success or leaves the
+    graph unchanged on failure. An update merges its plan subgraph; an acquire
+    publishes its produced values without merging the already-committed graph
+    back into itself. `on_job_finished()` is `noexcept`; allocation failures
     during commit and stopped job completions are reported through the handle
     instead of unwinding. Cancellation uses the observer state's stop token: it
     is forwarded to the execution waves, so `handle::cancel()` stops in-flight
@@ -227,14 +255,46 @@
     `input_data_type = tuple<string, shared_ptr<asset_data>>`, and
     `task_type = stdexec::task<shared_ptr<asset_data>>`. `validate()` checks
     version/params/input declarations; `execute()` returns the task; and
-    `load_params()` decodes JSON text into `shared_ptr<const void>`. Producers
-    are const/thread-safe after construction and do not receive URIs or a
-    scheduler.
+    `load_params(version, const params_type&)` decodes a source parameter value
+    and returns `std::expected<std::shared_ptr<const void>, std::error_code>`
+    (success/null means no parameters). It is only called for `source` values;
+    empty/decoded values pass through the registry. Typed decoding goes through
+    `params_decoder<T>`; producers do not include or name Boost.JSON/YAML types.
+    Producers are const/thread-safe after construction and do not receive URIs
+    or a scheduler.
   - `producer_registry` (`detail/producer_registry.hpp`): implemented immutable
     `producer_map_type` id→`unique_ptr<producer_base>` lookup, with
-    `producer_params_type` alias and a `load_params()` forwarding hook.
-    `find()` returns a non-const `producer_base*` so the import layer can store
-    it in `recipe_definition`. No registration API after construction.
+    `producer_params_type` alias, a `load_params()` forwarding hook, and
+    `bind_params()` which decodes a source declaration through an
+    already-resolved producer (no second lookup, producer `error_code` passed
+    through, exceptions converted to `invalid_argument`). `find()` returns a
+    non-const `producer_base*` so the import layer can store it in
+    `recipe_definition`. No registration API after construction.
+  - `desc/format_decoder.hpp` (optional public header, not in the umbrella):
+    `desc::params_decoder<T>{}.decode(params, value)` dispatches on the private
+    source format and calls `params_decoder<T>::decode_value(reader, value)`.
+    The primary template maps public `BOOST_DESCRIBE_STRUCT`/`CLASS` members
+    and rejects unknown fields; library specializations cover bool, signed and
+    unsigned integers, float/double, `std::string`, `std::vector<T>`,
+    `std::map<std::string,T>`, `std::optional<T>`, and described enums.
+    Producers may fully specialize `params_decoder<T>` to supply a custom
+    strategy. Missing fields keep the `T{}` default; numeric range, enum name,
+    type, and unknown-field failures return `desc::format_errc`. Unsupported
+    globally-disabled formats return `unsupported_format`. The generic
+    traversal needs Boost.Describe; JSON uses `desc/format/json/json_reader.hpp`.
+  - `desc/format/recipe_import.hpp/.cpp`: format-neutral `desc::recipe_errc`,
+    `desc::recipe_diagnostic` (code/source/path/message), and
+    `desc::recipe_import_result = expected<vector<desc::recipe>, vector<recipe_diagnostic>>`.
+    `desc/format/json/recipe_json.hpp/.cpp` exposes
+    `desc::parse_recipe_json(string/istream)` and
+    `desc::parse_recipe_json_file(path)`.
+    The JSON schema requires `schema == 1`, `recipes[]`, recipe `uri` (kind is
+    derived), optional role (default intermediate) and named dependencies,
+    and producer `id`/version/params. Import is all-or-none; unknown fields,
+    invalid URIs/roles, duplicate recipe URIs, duplicate dependency names, and
+    non-object params are diagnostics. Limits: 16 MiB, 4096 recipes, 256
+    dependencies per recipe, JSON depth 64. Boost.JSON collapses duplicate
+    object keys to the last value; duplicate-key rejection is a TODO.
 - `detail::asset_slot_set` (in `detail/asset_slot_set.hpp`) owns the slot map
   and atomic asset-data generation. It has no mutex: the owning
   `manager::state::mutex` serializes access except `generation()`.
@@ -249,21 +309,25 @@
   declared before `state_`, so producer implementations outlive definitions in
   the graph, and a `std::unique_ptr<detail::load_coordinator> coordinator_`
   declared after `state_`. The coordinator receives only `manager::state&`;
-  producer resolution happens in `manager::make_recipe_definition()` before a
-  request reaches the coordinator. manager.hpp includes
+  producer resolution and source-parameter binding happen in
+  `manager::make_recipe_definition()` before a request reaches the
+  coordinator. manager.hpp includes
   `detail/asset_slot_set.hpp`, `detail/recipe_graph.hpp`, and
   `detail/producer_registry.hpp` because those members are held by value; the
   coordinator is held through a unique pointer to break the header cycle.
 - `manager` has `producer_map_type`; the constructor moves a producer map into
   the registry and creates the coordinator. `spawn_upsert_recipe()` accepts
-  `std::span<const recipe_desc>`, converts descriptions into definitions, stops
+  `std::span<const desc::recipe>`, converts descriptions into definitions, stops
   at the first prebuild error, and submits a `load_request` to
   `coordinator_->spawn_load()`. It does not perform graph dependency/cycle
   checks. It returns
   `runtime::execution::handle<std::expected<void, std::error_code>>`;
-  prebuild errors are written as `unexpected(error_code)`. Definition
-  construction and producer `validate()` exceptions propagate from
-  `make_recipe_definition` instead of being converted.
+  prebuild errors are written as `unexpected(error_code)`. Source producer
+  parameters are decoded through the resolved producer; the producer's
+  `error_code` is forwarded unchanged, while a throwing `load_params()` becomes
+  `invalid_argument`. Definition construction and producer `validate()`
+  exceptions propagate from `make_recipe_definition` instead of being
+  converted.
 - `detail::asset_slot` (in `detail/asset_slot.hpp`, namespace
   `cyberverse::resource::detail`) is an internal type: the umbrella does not
   include it. It is created by `asset_slot_set` with `std::make_shared` and
@@ -290,20 +354,20 @@
     `detail/load_claims.cpp`, `detail/load_coordinator.cpp`,
     `detail/load_executor.cpp`, `detail/producer_registry.cpp`,
     `detail/recipe_definition.cpp`, `detail/load_plan.cpp`,
-    `detail/recipe_graph.cpp`): anything with lock
+    `detail/recipe_graph.cpp`, `desc/recipe.cpp`): anything with lock
     hand-offs, allocation, dedupe, multi-step state, or an async operation
     entry point (the manager acquire/observation entry points, slot creation,
     lease copy/move/merge/erase bookkeeping, the asset-set acquire/update/pin
     bookkeeping, graph node/edge maintenance, recipe definition normalization,
-    and load-plan validation). The intentional
+    source parameter staging, and load-plan validation). The intentional
     header exceptions are the constrained range `manager::get` and
     `manager::compute_updates` templates, which must be visible at the call
     site; keep their bodies minimal (one lock, one iteration, result fill).
   Keep `manager.cpp`, `detail/asset_slot_set.cpp`, `asset_lease.cpp`,
   `asset_set.cpp`, `detail/load_claims.cpp`, `detail/load_coordinator.cpp`,
   `detail/load_executor.cpp`, `detail/producer_registry.cpp`,
-  `detail/recipe_definition.cpp`, `detail/load_plan.cpp`, and
-  `detail/recipe_graph.cpp` in `SOURCE_FILES`.
+  `detail/recipe_definition.cpp`, `detail/load_plan.cpp`,
+  `detail/recipe_graph.cpp`, and `desc/recipe.cpp` in `SOURCE_FILES`.
   Do not blanket move a whole class into headers or into a `.cpp`; apply
   this rule per member and keep the Doxygen documentation in the header.
 - `manager` privately holds one nested `state`, whose `mutex`
@@ -332,28 +396,38 @@
     query/edit APIs remain next-stage work. Commit-time publication goes
     through `load_coordinator::commit_plan`.
 - Acquire is deliberately **synchronous in its demand registration**; do not
-  add `async_acquire` or `start_acquire` back. It is a pure in-memory operation
-  (hash lookup, atomic demand count, occasional map insertion, one lease-map
-  node per distinct URI), an asynchronous wrapper around the registration
-  would make the instant demand becomes effective nondeterministic relative to
-  update/reap passes, and the manager lock still serializes it. Details:
-  - `acquire(uri) -> std::tuple<asset_lease, runtime::execution::handle<>>`:
+  add `async_acquire` or `start_acquire` back. Demand registration itself stays
+  an in-memory operation (hash lookup, atomic demand count, occasional map
+  insertion, one lease-map node per distinct URI); when a target has no
+  published data, acquire additionally submits one acquire request and returns
+  an attached typed handle. The state lock is released before submission because
+  coordinator admission derives the plan under that lock on the caller thread.
+  Details:
+  - `acquire(uri) -> std::tuple<asset_lease, manager::load_handle_type>`:
     shared lock + find on the hit path; the miss path upgrades to the unique
-    lock, inserts the asset, and returns a one-URI lease. The call also starts
-    the background load; the load task is not implemented in this stage, so the
-    returned handle is unattached.
+    lock, inserts the asset, and takes the demand reference. An already-published
+    target returns an attached success handle without submitting work; a missing
+    target is submitted as a one-target acquire request.
   - `acquire(std::span<const uri>) -> std::tuple<asset_lease,
-    runtime::execution::handle<>>`: keeps the shared lock while every target
+    manager::load_handle_type>`: keeps the shared lock while every target
     exists; the first miss releases it and continues under the unique lock for
     the remaining targets. It returns one lease keyed by URI, so duplicate URIs
-    collapse into one demand reference; there is no order guarantee. Demand
+    collapse into one demand reference; there is no order guarantee. Every
+    target without published data is submitted together as one acquire request
+    (single atomic failure domain); if none needs loading the handle is already
+    successful, and an empty input returns an unattached handle. Demand
     references taken before the lock hand-off keep the slots out of the
     reaping pass. If a future profile shows a very large bulk acquire stalling
     a frame, add a chunked synchronous API, not an async one.
+  - `manager::load_handle_type` is
+    `handle<std::expected<void, std::error_code>>`. Plan/producer errors and
+    cancellation are reported through the expected value (unknown target is
+    `no_such_file_or_directory`; an uninitialized scheduler reports its error
+    code).
   - The old manager-level eager `async_load`/`async_update`/`start_load`/
     `spawn_load` families were removed; do not reintroduce them. Acquire owns
     its own load observer. `detail::load_coordinator::spawn_load` is the
-    internal recipe-update entry point.
+    internal update/acquire entry point.
 - `asset_lease` is the public multi-URI demand set:
   - It holds one private
     `std::unordered_map<uri, std::shared_ptr<detail::asset_slot>> slots_` and
@@ -383,7 +457,7 @@
   - `acquire(uri)` / `acquire(std::span<const uri>)` call `manager::acquire`,
     merge the returned lease into the private demand set, `try_emplace` every
     requested URI with a null value (an existing entry is never reset), and
-    return the manager's load handle.
+    return the manager's typed load handle (`asset_set::load_handle_type`).
   - `update()` passes `data_` directly to `manager::compute_updates`, applies
     each changed entry with `insert_or_assign` (null clears the value but keeps
     the URI), records the observed generation, and returns `update_result`.
@@ -403,23 +477,24 @@
   `manager::asset_generation`, `manager::asset_use_count`, `manager::asset_count`,
   the multi-URI `asset_lease` bookkeeping, the `asset_set`
   acquire/update/get/pin bookkeeping, the detail recipe graph node/edge
-  API, `recipe_desc`, `detail::recipe_definition`, the validated
+  API, `desc::recipe`, `detail::recipe_definition`, the validated
   `detail::load_plan` data type, `manager::spawn_upsert_recipe`, coordinator
   queue/graph-validation/claims-admission/wavefront-execution/commit/cancel/
   progress, `detail::load_executor`, `load_claims::conflicts_with`, and
   `detail::producer_registry` are implemented. `manager::state`,
   `detail::asset_slot_set`, the manager-owned producer registry, and the
-  coordinator are wired into manager. Producer execution, plan building, claim
-  admission, commit-time publication, and generation advancement are
+  coordinator are wired into manager. Producer execution, update/acquire plan
+  building (`detail/load_plan_build`: `build_load_plan`/`build_acquire_plan`),
+  claim admission, commit-time publication, and generation advancement are
   implemented, including `asset_slot_set::publish`/`advance_generation`.
+  Update commits merge the plan subgraph; acquire commits only publish values.
   `build_sub_graph` and `merge_sub_graph` are implemented on the graph;
-  only `erase_node` remains declaration-only. The
-  `manager::acquire` background load task, reaping, recipe
-  source/priority/hash/import/stage, recipe payload/evaluation, and additional
-  manager recipe query/edit APIs remain unimplemented. The manager does not load or publish asset
-  data on `acquire` yet, so an `asset_set` update sees only null values. The
-  current load plan is a single all-or-none failure domain; do not add
-  partial-success or multi-closure APIs before the TODO design is resolved.
+  only `erase_node` remains declaration-only. Reload requests are still
+  rejected with `operation_not_supported`; reaping, recipe
+  source/priority/hash and stage, recipe payload/evaluation, and additional
+  manager recipe query/edit APIs remain unimplemented. The current load plan is
+  a single all-or-none failure domain; do not add partial-success or
+  multi-closure APIs before the TODO design is resolved.
 
 - Load execution concurrency is wavefront, not a general dynamic graph: waves
   are derived from the immutable plan's dependency depth, and a wave barrier
@@ -441,22 +516,41 @@
   asset_set acquire/update/pin behavior, the `detail::recipe_graph` API
   (node dedupe, named edges, duplicate name/URI/self/cycle rejection, symmetric
   adjacency, name/URI removal, dependency-closure extraction, and self/candidate
-  merging), the `recipe_desc` nested field/kind/default/
+  merging), the `desc::recipe` field/kind/default/
   aggregate contract, `detail::recipe_definition` kind/named-dependency
   normalization, node definition attachment, valid/invalid
   `detail::load_plan` construction, the manager/asset_slot_set API shape,
   async spawn prebuild/graph-validation handles, async task completion/commit,
   valid dependent requests, claims conflict combinations, producer registry
-  lookup/load, and compile-time signatures for the
+  lookup/binding/decoding (including producer-returned error codes and the
+  exception fallback), `desc::recipe` source/decoded params, and compile-time
+  signatures for the
   coordinator/claims/request/job/producer API and erase/build/merge APIs;
   the RTTI-free probe is a compile-only OBJECT target, so it has no test
   executable and needs no `main`.
   `test/load_executor_test.cpp` covers the wavefront layout (chain, diamond,
   materialized inputs, empty plan), ordered results, real overlap of
   independent nodes, first-error sibling cancellation and skipped later waves,
-  entry/running cancellation, null results, and a null plan. `resource_model_test.cpp` additionally covers handle progress, manager
-  cancellation without commit/generation change, and manager destruction with
-  an in-flight job.
+  entry/running cancellation, null results, and a null plan. It also covers
+  `build_acquire_plan` (missing closure, published dependency materialization,
+  stale dependency subtree reload, published-target skip, no reverse-dependent
+  expansion, unknown target, duplicate targets). `format_decoder_test.cpp`
+  covers the Boost.Describe aggregate/scalar/container/optional/enum mappings,
+  missing-field defaults, unknown-field/type/range errors, a custom
+  `params_decoder<T>` specialization, source-state dispatch, and the
+  JSON-disabled `unsupported_format` path using an in-memory reader.
+  `recipe_json_test.cpp` covers valid string/stream/file imports, kind
+  derivation, schema/field/role/URI errors, duplicate recipe/dependency
+  diagnostics, params non-object rejection, and file I/O errors.
+  `resource_flow_test.cpp` is the public-surface integration test: a real JSON
+  configuration parsed by `recipe_json` and fake script/binary producers using
+  `params_decoder<T>` drive config upsert, acquire reuse of published values,
+  acquire-before-upsert (first fails, then succeeds), deferred acquire behind an
+  in-flight update, asset_set tracking/pin, and param-decoding failure before
+  queueing. `resource_model_test.cpp` additionally covers acquire no-op for
+  published assets, unknown recipes, deferred acquire behind an in-flight
+  update, acquire cancellation, handle progress, manager cancellation without
+  commit/generation change, and manager destruction with an in-flight job.
   Runtime is resolved by
   `cmake/engine_dep_runtime.cmake`; set `CYBERVERSE_STDEXEC_DIR`
   (and, when needed, `FETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE`) to reuse an

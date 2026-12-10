@@ -2,7 +2,7 @@
  * @file load_claims.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Read/write conflict set derived for an active load job
- * @version 0.1
+ * @version 0.2
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026

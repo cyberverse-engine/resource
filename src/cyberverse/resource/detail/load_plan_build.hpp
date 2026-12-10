@@ -2,7 +2,7 @@
  * @file load_plan_build.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Build an immutable load plan from a recipe update and live graph
- * @version 0.1
+ * @version 0.2
  * @date 2026-12-09
  *
  * @copyright Copyright (c) 2026
@@ -14,6 +14,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <span>
 #include <system_error>
 
 #include "cyberverse/resource/asset_data.hpp"
@@ -34,6 +35,8 @@ enum class load_plan_error_reason : std::uint8_t {
   duplicate_target,
   /** @brief A definition dependency is absent from the candidate graph. */
   missing_dependency,
+  /** @brief An acquire target is absent from the graph or has no definition. */
+  unknown_target,
   /** @brief The candidate graph contains a cycle. */
   cycle,
   /** @brief A node needed by the plan has no definition. */
@@ -87,6 +90,33 @@ using published_data_lookup = std::function<std::shared_ptr<asset_data>(uri)>;
  */
 [[nodiscard]] std::expected<std::shared_ptr<const load_plan>, load_plan_error>
 build_load_plan(const recipe_graph& graph, const load_request& request, published_data_lookup published_data);
+
+/**
+ * @brief Derive an acquire plan for targets that are not published yet.
+ *
+ * Unlike an update plan, an acquire plan has no definition changes and no
+ * reverse-dependent expansion: `dirty_nodes()` contains only the requested
+ * targets that lack published data, and the plan loads their forward dependency
+ * closure. A target that already has published data is skipped entirely; if
+ * every target is already published, the result is an empty plan.
+ *
+ * A dependency is materialized only when it is published and its whole
+ * dependency subtree is materialized; otherwise it is reloaded, which keeps an
+ * acquire from consuming a value that was built on an unavailable dependency.
+ *
+ * The caller must hold the manager state shared lock for the duration of the
+ * call. The builder only reads @p graph and resolves published values through
+ * @p published_data; it never mutates manager state or takes locks itself.
+ *
+ * @param graph Current committed recipe graph
+ * @param targets Acquire roots; duplicates are ignored
+ * @param published_data Published-value lookup; may return null for unloaded URIs
+ * @return Immutable plan, or the first structural derivation error
+ *
+ * @throw std::bad_alloc When plan construction allocations fail
+ */
+[[nodiscard]] std::expected<std::shared_ptr<const load_plan>, load_plan_error>
+build_acquire_plan(const recipe_graph& graph, std::span<const uri> targets, published_data_lookup published_data);
 
 } // namespace detail
 } // namespace resource

@@ -2,7 +2,7 @@
  * @file asset_set.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Implementation of the asset-set demand tracking and snapshot publisher
- * @version 0.3
+ * @version 0.4
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -22,14 +22,14 @@ namespace resource {
 
 asset_set::asset_set(manager& source) noexcept : source_(&source), generation_(source.asset_generation()) {}
 
-runtime::execution::handle<> asset_set::acquire(uri target) {
+asset_set::load_handle_type asset_set::acquire(uri target) {
   auto acquired = source_->acquire(target);
   leases_.merge(std::move(std::get<0>(acquired)));
   data_.try_emplace(target, nullptr);
   return std::move(std::get<1>(acquired));
 }
 
-runtime::execution::handle<> asset_set::acquire(std::span<const uri> targets) {
+asset_set::load_handle_type asset_set::acquire(std::span<const uri> targets) {
   auto acquired = source_->acquire(targets);
   leases_.merge(std::move(std::get<0>(acquired)));
   for (const uri target : targets) {

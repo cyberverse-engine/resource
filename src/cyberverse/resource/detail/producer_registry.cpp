@@ -2,7 +2,7 @@
  * @file producer_registry.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Implementation of immutable producer lookup and parameter loading
- * @version 0.2
+ * @version 0.5
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -11,6 +11,7 @@
 #include "cyberverse/resource/detail/producer_registry.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <expected>
 #include <stdexcept>
 #include <string_view>
@@ -41,24 +42,41 @@ producer_base* producer_registry::find(std::string_view id) const noexcept {
   return entry == producers_.end() ? nullptr : entry->second.get();
 }
 
-bool producer_registry::validate(const recipe_desc::producer_type& producer) const noexcept {
-  return contains(producer.id);
-}
+bool producer_registry::validate(const desc::producer& descriptor) const noexcept { return contains(descriptor.id); }
 
 std::expected<producer_registry::producer_params_type, std::error_code>
-producer_registry::load_params(std::string_view id, std::uint32_t version, std::string_view json_text) const {
-  const producer_base* producer = find(id);
-  if (producer == nullptr) {
-    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-  }
-
+producer_registry::decode(const producer_base& producer, std::uint32_t version, const producer_params_type& params) {
   try {
-    return producer_params_type{ producer->load_params(version, json_text) };
+    auto decoded = producer.load_params(version, params);
+    if (!decoded) {
+      return std::unexpected(decoded.error());
+    }
+    return producer_params_type{ std::move(*decoded) };
   } catch (const std::exception&) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   } catch (...) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
+}
+
+std::expected<producer_registry::producer_params_type, std::error_code>
+producer_registry::bind_params(const producer_base& producer, const desc::producer& declaration) const {
+  if (declaration.params.state() != producer_params_type::value_state::source) {
+    return declaration.params;
+  }
+  return decode(producer, declaration.version, declaration.params);
+}
+
+std::expected<producer_registry::producer_params_type, std::error_code>
+producer_registry::load_params(std::string_view id, std::uint32_t version, const producer_params_type& params) const {
+  const producer_base* producer = find(id);
+  if (producer == nullptr) {
+    return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  }
+  if (params.state() != producer_params_type::value_state::source) {
+    return params;
+  }
+  return decode(*producer, version, params);
 }
 
 } // namespace detail

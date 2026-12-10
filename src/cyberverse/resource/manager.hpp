@@ -2,7 +2,7 @@
  * @file manager.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Top-level resource manager facade
- * @version 0.8
+ * @version 0.11
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -22,14 +22,15 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "cyberverse/resource/asset_data.hpp"
 #include "cyberverse/resource/asset_lease.hpp"
+#include "cyberverse/resource/desc/recipe.hpp"
 #include "cyberverse/resource/detail/asset_slot_set.hpp"
 #include "cyberverse/resource/detail/producer_registry.hpp"
 #include "cyberverse/resource/detail/recipe_graph.hpp"
 #include "cyberverse/resource/producer_base.hpp"
-#include "cyberverse/resource/recipe_desc.hpp"
 #include "cyberverse/resource/uri.hpp"
 #include "cyberverse/resource/version.hpp"
 #include "cyberverse/runtime/execution/handle.hpp"
@@ -63,9 +64,10 @@ class load_coordinator;
  *
  * Demand and loading are one operation now: `acquire()` registers demand
  * synchronously and returns a tuple of the demand lease and a non-owning
- * `runtime::execution::handle<>` observing the background load it starts. The
- * load pass is not implemented in this stage, so the handle is currently
- * unattached. The lease holds at most one demand reference per distinct URI.
+ * `load_handle_type` observing the load it starts. Targets that already have
+ * published data complete immediately; the remaining targets are submitted as
+ * one acquire request and evaluated by the manager-owned load coordinator. The
+ * lease holds at most one demand reference per distinct URI.
  *
  * Observation is split into three entry points:
  * - `get(uri)` returns the current asset data of one asset.
@@ -80,8 +82,10 @@ class load_coordinator;
  * lock to insert the map entry. The bulk overload keeps the shared lock while
  * every target is present and upgrades once at the first miss; the demand
  * references taken before the hand-off keep their slots out of the reaping
- * pass. If a future profile shows a very large bulk acquire stalling a frame,
- * add a chunked synchronous API rather than an asynchronous acquire.
+ * pass. The state lock is released before submitting the acquire request,
+ * because coordinator admission derives the plan under that same lock. If a
+ * future profile shows a very large bulk acquire stalling a frame, add a
+ * chunked synchronous API rather than an asynchronous acquire.
  *
  * Locking:
  * - `get()` (single and range), `compute_updates()`, `asset_contains()`,
@@ -107,13 +111,16 @@ class load_coordinator;
  *
  * Stage boundary: acquire, `get`, `compute_updates`, `asset_contains`,
  * `asset_generation`, `asset_count`, and `asset_use_count` are implemented as
- * in-memory reads/bookkeeping. Asset-data publication, including generation
- * bumps, is implemented through the coordinator commit; the acquire-driven
- * loading, recipe evaluation, and reaping are not implemented, so acquire
- * returns an unattached load observer instead of starting a real task.
+ * in-memory reads/bookkeeping plus acquire-driven loading. Asset-data
+ * publication, including generation bumps, is implemented through the
+ * coordinator commit; reaping and recipe query/edit APIs are still future work.
+ * Acquire-driven producer execution runs on the scheduler pool, so the caller
+ * must initialize `runtime::execution::default_scheduler()` before a load that
+ * actually needs producer work; the returned handle then reports any
+ * submission error.
  *
  * Recipe storage: the private manager state owns the committed
- * `detail::recipe_graph`. `spawn_upsert_recipe()` converts public `recipe_desc`
+ * `detail::recipe_graph`. `spawn_upsert_recipe()` converts public `desc::recipe`
  * values into internal definitions and submits a request to the manager-owned
  * load coordinator. Graph validation, cycle detection, execution, and commit
  * are coordinator responsibilities; recipe query/edit APIs remain future work.
@@ -124,7 +131,8 @@ class load_coordinator;
  * not be accessed through a dangling pointer after destruction.
  *
  * Thread safety: the query and acquire methods are safe for concurrent
- * callers. No background thread or task is started in this stage.
+ * callers. Loaded work runs on the scheduler pool; acquire itself does not
+ * create a thread and the coordinator joins its jobs during destruction.
  *
  * The trivial observers (constructors/destructor, `get(uri)`, the range `get`
  * and `compute_updates` templates, `asset_contains`, `asset_generation`,
@@ -155,6 +163,9 @@ private:
   friend class detail::load_coordinator;
 
 public:
+  /** @brief Non-owning observer of one submitted load. */
+  using load_handle_type = runtime::execution::handle<std::expected<void, std::error_code>>;
+
   /** @brief Producer implementations keyed by their stable id. */
   using producer_map_type = std::unordered_map<std::string, std::unique_ptr<producer_base>>;
 
@@ -315,31 +326,42 @@ public:
   }
 
   /**
-   * @brief Register demand for @p target, start a load, and return its lease.
+   * @brief Register demand for @p target and start its load when needed.
    *
    * The common path takes only the shared lock and returns a lease holding the
    * existing slot. A missing slot upgrades to the unique lock to insert the map
-   * entry. The returned handle observes the background load started by this
-   * call; the load pass is not implemented in this stage, so the handle is
-   * currently unattached. The lease hides its slot pointer; destroy it to drop
-   * the demand.
+   * entry. Demand registration is synchronous; when the target has no published
+   * data, the call additionally submits one acquire request to the load
+   * coordinator after releasing the state lock. The returned handle observes
+   * that request; if the target is already published, the handle is already
+   * attached and successful and no producer runs.
+   *
+   * A non-empty acquire always returns an attached handle. Errors and
+   * cancellation are reported through the handle's
+   * `std::expected<void, std::error_code>` value; an unknown recipe completes
+   * with `std::errc::no_such_file_or_directory`, and an uninitialized scheduler
+   * completes with the scheduler's error code.
    *
    * @param target URI to acquire
    * @return Demand lease for @p target plus a non-owning load observer
    *
-   * @throw std::bad_alloc When creating the slot or the lease map entry fails
+   * @throw std::bad_alloc When creating the slot, the lease, or the request fails
    */
-  [[nodiscard]] std::tuple<asset_lease, runtime::execution::handle<>> acquire(uri target);
+  [[nodiscard]] std::tuple<asset_lease, load_handle_type> acquire(uri target);
 
   /**
    * @brief Register demand for every distinct URI in @p targets and load them.
    *
    * Returns one lease containing one demand reference per distinct URI plus a
-   * non-owning observer of the background load. Duplicate URIs (repeated in
-   * the input) collapse into a single reference; call `acquire()` again if
-   * independent demand references are required. The lease map has no
-   * meaningful iteration order. The handle is currently unattached because the
-   * load pass is not implemented.
+   * non-owning observer of the load of the targets that were not published at
+   * registration time. Duplicate URIs (repeated in the input) collapse into a
+   * single reference; call `acquire()` again if independent demand references
+   * are required. The lease map has no meaningful iteration order.
+   *
+   * Every missing target is submitted as one acquire request, so the batch
+   * shares that plan's atomic failure domain. If no target needs loading, the
+   * returned handle is already attached and successful. An empty input returns
+   * an empty lease and an unattached handle.
    *
    * The shared lock is held while every target already exists. The first miss
    * releases it and continues under the unique lock, creating the remaining
@@ -351,25 +373,28 @@ public:
    * @param targets URIs to acquire
    * @return Demand lease for every distinct input URI plus a load observer
    *
-   * @throw std::bad_alloc When creating a slot or a lease entry fails
+   * @throw std::bad_alloc When creating a slot, a lease entry, or the request fails
    */
-  [[nodiscard]] std::tuple<asset_lease, runtime::execution::handle<>> acquire(std::span<const uri> targets);
+  [[nodiscard]] std::tuple<asset_lease, load_handle_type> acquire(std::span<const uri> targets);
 
   /**
    * @brief Build a recipe update and submit it to the load coordinator.
    *
    * Each description is converted into a `detail::recipe_definition` before
    * queueing. This stage validates URI text, output kind, producer lookup,
-   * per-definition dependency structure, and the producer contract, but does
+   * per-definition dependency structure, and the producer contract, and it
+   * decodes source producer parameters through the resolved producer. It does
    * not check whether dependency URIs exist in the graph, whether they form a
    * cycle, or whether they overwrite an existing recipe. Those graph checks are
    * performed by `detail::load_coordinator::pump()`.
    *
    * A synchronous conversion error completes the returned handle with
-   * `std::unexpected(error)`. On successful conversion the request is queued;
-   * graph validation, stdexec submission, and commit happen asynchronously.
-   * The returned handle is non-owning and remains valid while its shared
-   * completion state is alive.
+   * `std::unexpected(error)`. Parameter-decoding errors returned by the
+   * producer are forwarded unchanged; exceptions thrown by a producer's
+   * `load_params()` are converted to `std::errc::invalid_argument`. On
+   * successful conversion the request is queued; graph validation, stdexec
+   * submission, and commit happen asynchronously. The returned handle is
+   * non-owning and remains valid while its shared completion state is alive.
    *
    * @pre `runtime::execution::default_scheduler()` has been initialized before
    *      a valid update is submitted; otherwise the handle completes with the
@@ -383,8 +408,7 @@ public:
    * @throw ... Whatever producer implementations throw from validate()
    * @throw std::bad_alloc When constructing a definition or queue entry fails
    */
-  [[nodiscard]] runtime::execution::handle<std::expected<void, std::error_code>>
-  spawn_upsert_recipe(std::span<const recipe_desc> descriptions);
+  [[nodiscard]] load_handle_type spawn_upsert_recipe(std::span<const desc::recipe> descriptions);
 
   /**
    * @brief Generation of the published asset-data table.
@@ -422,19 +446,34 @@ private:
    * @brief Convert one public description into an internal definition.
    *
    * Resolves the target URI and kind, all dependency URIs, and the producer
-   * implementation; validates the producer contract; then constructs the
-   * immutable definition. Exceptions from definition construction and producer
-   * validation are not caught here.
+   * implementation; binds source producer parameters through that producer's
+   * `load_params()`; validates the producer contract; then constructs the
+   * immutable definition. This is the only place where a producer is resolved
+   * for a recipe, so one description performs exactly one registry lookup.
    *
    * @param description Public recipe description
-   * @return Definition, or the first returned conversion/validation error
+   * @return Definition, or the first URI/kind/producer/parameter/validation
+   *         error
    *
    * @throw std::invalid_argument When the definition rejects duplicate/empty
    *        dependency names or duplicate dependency URIs
    * @throw ... Whatever the producer implementation throws from validate()
    */
   [[nodiscard]] std::expected<detail::recipe_definition, std::error_code>
-  make_recipe_definition(const recipe_desc& description) const;
+  make_recipe_definition(const desc::recipe& description) const;
+
+  /**
+   * @brief Submit one acquire request for @p targets.
+   *
+   * Must be called without holding the manager state lock: coordinator
+   * admission derives the plan under that lock on the caller thread.
+   *
+   * @param targets Non-empty acquire roots; ownership is transferred
+   * @return Non-owning observer of the submitted request
+   *
+   * @throw std::bad_alloc When queueing the request fails
+   */
+  [[nodiscard]] load_handle_type submit_acquire(std::vector<uri> targets);
 
   /**
    * @brief Immutable producer registry.

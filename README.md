@@ -9,23 +9,28 @@ carries URI registration errors.
 
 The data model is a **design-stage API skeleton**. Public types are
 `asset_data`/`make_asset_data`, `asset_lease`, `asset_set`,
-`asset_set::snapshot`, `recipe_desc`, `producer_base`, and `manager`. Recipe topology, definitions, load plans, the slot storage, and the
+`asset_set::snapshot`, `desc::recipe`, `producer_base`, and `manager`. Recipe topology, definitions, load plans, the slot storage, and the
 load coordinator live under `detail/` and are not part of the public surface.
 The manager privately holds a nested `manager::state` that couples the recipe
 graph and asset slots under one state mutex, owns a `detail::load_coordinator`,
 and submits recipe updates through it. The coordinator queue/validation,
 claim-based admission, wavefront producer execution (`detail::load_executor`),
 cancellation, progress, and success-gated graph commit with publication and
-generation bumps are implemented. The `acquire` background load and reaping
-remain placeholders. See
+generation bumps are implemented. `acquire` submits an acquire request for
+targets without published data and returns a typed load handle; reaping remains
+a placeholder. See
 [`docs/resource_model.md`](docs/resource_model.md) for the design review, open
 gaps, and next-stage decisions. The URI identity architecture, benchmark
 results, and TODO list live in [`docs/uri.md`](docs/uri.md).
 
-The library depends on the C++ standard library, `Threads::Threads`, and
-`cyberverse::runtime` for `execution::handle`. It does not reference stdexec
-tasks directly, and does not depend on render-core, Diligent, platform, UI, or
-GLM.
+The core library depends on the C++ standard library, `Threads::Threads`, and
+`cyberverse::runtime` for `execution::handle`; it does not depend on
+render-core, Diligent, platform, UI, GLM, or Boost. Optional description-format
+targets add Boost only for consumers that opt in:
+`CYBERVERSE_RESOURCE_WITH_FORMAT_DECODER` (default ON) builds the
+header-only typed decoder (`cyberverse::resource::format_decoder`) from
+Boost.Describe, and `CYBERVERSE_RESOURCE_WITH_JSON` (default ON) builds the
+Boost.JSON reader (`format_json`) and the `recipe_json` importer. A core-only consumer can set both options off.
 
 ## Features
 
@@ -101,17 +106,45 @@ GLM.
     the complete post-merge adjacency before mutating; merging a graph into
     itself is a no-op.
     The types live in `detail/recipe_node.hpp` and `detail/recipe_graph.hpp`.
-  - `recipe_desc` (in `recipe_desc.hpp`) describes one recipe: `uri_text`,
-    explicit output `kind`, `role` (`intermediate`/`terminal`), named text
-    `dependencies`, and a nested `producer_type` with `id`, `version`, and
-    type-erased `params_type`. `dependency_type`, `producer_type`, and
-    `params_type` are nested to keep the namespace clean. `params_type` is a
-    no-RTTI `shared_ptr<const void>` holder; producer-specific code validates
-    the concrete type. The descriptor has no `uri` handles and no source/
-    priority/hash fields; JSON adapters must decode params through the
-    producer registry. `manager::spawn_upsert_recipe()` resolves `recipe_desc`
-    batches into definitions and submits them to the coordinator; graph
+  - `desc/recipe.hpp` is the public description layer in
+    `cyberverse::resource::desc`. `desc::recipe` carries `uri_text`, explicit
+    `kind`, `desc::recipe_role`, named `std::vector<desc::recipe_dependency>`,
+    and `desc::producer`; `desc::producer` carries `id`, `version`, and
+    `desc::producer_params`. The nested types were intentionally released to
+    namespace scope now that the namespace is dedicated to descriptions.
+    `desc::producer_params` is a no-RTTI type-erased holder with `empty`,
+    `decoded`, and `source` states. Source format/text are private; only
+    `state()` is public, adapters create source values with
+    `from_source(desc::recipe_format, text)`, and typed decoding goes through
+    `desc::params_decoder<T>` in the optional `desc/format_decoder.hpp`.
+    Source values are bound through the producer's `load_params()` during
+    definition conversion, so wire adapters never resolve producers.
+    `manager::spawn_upsert_recipe()` accepts `desc::recipe` batches; graph
     validation and commit are deferred to the coordinator.
+  - `desc/format.hpp` owns the append-only `desc::recipe_format` enum
+    (`json`, reserved `yaml`/`xml`). `desc/format_error.hpp` owns
+    `desc::format_errc` for typed parameter decoding.
+  - `desc/format_decoder.hpp` (optional header, separate target) provides
+    `desc::params_decoder<T>{}.decode(params, value)`. The primary template
+    maps public Boost.Describe aggregates and rejects unknown fields; library
+    specializations cover bool, signed/unsigned integers, float/double,
+    `std::string`, `std::vector<T>`, `std::map<std::string,T>`,
+    `std::optional<T>`, and described enums. Missing fields keep `T{}`
+    defaults; type/range/enum/unknown-field failures return
+    `desc::format_errc`, and a globally disabled format returns
+    `unsupported_format`. Producers may fully specialize
+    `desc::params_decoder<T>` for custom strategies. JSON uses
+    `desc/format/json/json_reader.hpp`.
+  - `recipe_json` (optional target) parses a JSON configuration from string,
+    stream, or file into `std::vector<desc::recipe>`, using
+    `desc::recipe_errc`/`desc::recipe_diagnostic` in
+    `desc/format/recipe_import.hpp`; entry points are
+    `desc::parse_recipe_json(...)` and `desc::parse_recipe_json_file(...)`.
+    The schema requires `schema == 1`, `recipes[]`, recipe `uri` (kind derived),
+    optional role/dependencies, and producer `id`/version/params; import is
+    all-or-none. Limits are 16 MiB, 4096 recipes, 256 dependencies per recipe,
+    and JSON depth 64. Boost.JSON collapses duplicate object keys to the last
+    value (duplicate-key rejection is a TODO).
   - `detail::recipe_definition` (in `detail/recipe_definition.hpp`) is the
     immutable internal content of one recipe: `uri`, explicit output `kind`,
     `role`, named dependency `uri`s normalized by exact text order, a
@@ -121,7 +154,7 @@ GLM.
     definition and load plan holding it. Names and dependency URIs are unique;
     the definition is copyable because params share immutable storage. It has
     no source, priority, hash, or fingerprint; `manager::spawn_upsert_recipe`
-    converts `recipe_desc` into it before submitting the update request.
+    converts `desc::recipe` into it before submitting the update request.
   - `detail::load_plan` (in `detail/load_plan.hpp`) is an immutable, move-only
     snapshot for one update/reload: it owns a `detail::recipe_graph`
     closure whose nodes all carry definitions, pins read-only dependency
@@ -151,8 +184,14 @@ GLM.
     `resource::producer_base` (public header `producer_base.hpp`) is the
     URI-agnostic producer interface: it validates declared `{name, kind}`
     inputs, executes with `{name, asset_data}` inputs as a stdexec task, and
-    loads typed parameters from JSON text. `detail::producer_registry` is the
-    implemented manager-owned lookup table. The scheduler must be initialized
+    decodes source parameters through `params_decoder<T>`. `load_params(version,
+    const params_type&)` returns
+    `std::expected<std::shared_ptr<const void>, std::error_code>`: expected
+    decoding failures carry the producer's error code to the loading handle,
+    while a thrown exception is converted to `std::errc::invalid_argument`.
+    `detail::producer_registry` is the implemented manager-owned lookup table;
+    its `bind_params()` decodes a source `desc::recipe` through the
+    already-resolved producer. The scheduler must be initialized
     by the caller. `scheduler::close()` cancels and joins every child scope
     before releasing the pool, so the manager may outlive the scheduler object;
     destroying the manager concurrently with `close()` is not allowed.
@@ -162,19 +201,24 @@ GLM.
     graph, `detail::asset_slot_set`, and one `shared_mutex`; that mutex protects
     both the graph and the slots. `asset_slot_set` owns the slot map and the
     atomic asset-data generation. Public operations:
-    - recipe import: `spawn_upsert_recipe(std::span<const recipe_desc>)` converts
+    - recipe import: `spawn_upsert_recipe(std::span<const desc::recipe>)` converts
       descriptions into definitions, submits them to the coordinator, and
       returns `runtime::execution::handle<std::expected<void, std::error_code>>`.
+      Conversion resolves each producer once and decodes source params through
+      its `load_params()`; producer error codes are forwarded unchanged.
       Prebuild errors complete the handle with `unexpected(error_code)`; graph
       validation and commit happen through the coordinator. Definition
       construction and producer `validate()` exceptions propagate;
     - acquire: `acquire(uri)` and `acquire(span)` return
-      `std::tuple<asset_lease, runtime::execution::handle<>>`. They register demand
-      synchronously (shared lock on the hit path, unique lock only to create a
-      missing slot) and start the load that will produce the asset data. The
-      load pass is a placeholder, so the handle is currently unattached. A bulk
-      lease holds one demand reference per distinct URI; duplicates in the
-      input collapse;
+      `std::tuple<asset_lease, manager::load_handle_type>` where the handle is
+      `runtime::execution::handle<std::expected<void, std::error_code>>`. They
+      register demand synchronously (shared lock on the hit path, unique lock
+      only to create a missing slot) and submit one acquire request for the
+      targets that have no published data. Already-loaded targets complete
+      immediately without running a producer. A bulk lease holds one demand
+      reference per distinct URI and duplicates in the input collapse; an empty
+      batch returns an unattached handle. The handle reports producer/plan
+      errors and cancellation through its `expected` value;
     - single get: `get(uri) -> std::shared_ptr<asset_data>` returns the current
       published value (null when missing or unloaded);
     - range get: `get(URI range, generation_type* out_generation = nullptr)
@@ -194,7 +238,7 @@ GLM.
     an `asset_lease`, a `URI -> std::shared_ptr<asset_data>` map (`data_`), and
     the last update generation. `acquire(uri)` / `acquire(span)` call the
     manager, merge the returned lease, insert every not-yet-tracked URI with a
-    null value, and return the manager's load handle. `update()` hands the
+    null value, and return the manager's typed load handle. `update()` hands the
     tracked map to `manager::compute_updates` and applies the diff in place;
     `get(uri)` reads the tracked map; `pin()` returns a
     fresh immutable `asset_set::snapshot` and copies the map once per call.
@@ -215,7 +259,7 @@ GLM.
 #include "cyberverse/resource/asset_data.hpp"
 #include "cyberverse/resource/kind.hpp"
 #include "cyberverse/resource/manager.hpp"
-#include "cyberverse/resource/recipe_desc.hpp"
+#include "cyberverse/resource/desc/recipe.hpp"
 #include "cyberverse/resource/uno.hpp"
 #include "cyberverse/resource/uri.hpp"
 #include "cyberverse/resource/uri_literal.hpp"
@@ -262,14 +306,17 @@ res::uri target = res::must_make_uri("@texture/cyberverse-engine/albedo");
 
 ## Data model example (design stage)
 
-The following sketch shows the intended API shape. The acquire-driven load is
-still a placeholder in this stage; recipe upserts execute asynchronously. See
+The following sketch shows the intended API shape. Recipe upserts and acquire
+loads execute asynchronously through the coordinator. See
 `docs/resource_model.md`.
 
 ```cpp
+#include <expected>
 #include <memory>
 #include <span>
+#include <system_error>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -300,10 +347,14 @@ const int legacy_metadata = mesh->recipe_hash();
 res::manager manager;
 const res::uri module_uri = res::must_make_uri("@mesh/cyberverse-engine/module");
 
-// Acquire registers demand and starts the (placeholder) load. The tuple holds
-// the demand lease and a non-owning load observer.
+// Acquire registers demand and starts the load when the target is not
+// published yet. The tuple holds the demand lease and a non-owning load
+// observer; an unknown recipe is reported through the handle's expected value.
 auto [lease, load] = manager.acquire(module_uri);
 const std::size_t demand_count = manager.asset_use_count(module_uri);
+if (load.wait()) {
+  const std::expected<void, std::error_code>& outcome = load.value();
+}
 
 // A bulk lease holds one demand reference per distinct URI.
 const res::uri more_uris[] = { module_uri };
@@ -343,7 +394,7 @@ publisher, `detail/recipe_graph.cpp` for graph node/edge maintenance,
 `detail/load_plan.cpp` for load-plan validation).
 
 - Public data model headers: `asset_data`, `asset_lease`, `asset_set`
-  (including `asset_set::snapshot`), `recipe_desc`, `producer_base`, and `manager`.
+  (including `asset_set::snapshot`), `desc::recipe`, `producer_base`, and `manager`.
 - Internal detail headers: `asset_slot`, `asset_slot_set`,
   `recipe_node`, `recipe_definition`, `recipe_graph`, `load_plan`,
   `load_request`, `load_claims`, `load_job`,
@@ -356,24 +407,23 @@ publisher, `detail/recipe_graph.cpp` for graph node/edge maintenance,
   `uri` / `uri_literal`, and the asset/lease/set/manager wrappers.
 
 Implemented today: asset data construction and casting, the multi-URI
-`asset_lease`, manager synchronous `acquire`, range `get`, `compute_updates`,
-`asset_contains`, `asset_generation`, `asset_count`, `asset_use_count`, and
-`spawn_upsert_recipe`, the public `producer_base` interface and manager-owned
-`producer_registry`, coordinator queue/graph-validation/asynchronous
-submission/commit, `load_claims::conflicts_with`, the `asset_set`
+`asset_lease`, manager synchronous `acquire` with acquire-driven loading, range
+`get`, `compute_updates`, `asset_contains`, `asset_generation`, `asset_count`,
+`asset_use_count`, and `spawn_upsert_recipe`, the public `producer_base`
+interface and manager-owned `producer_registry`, coordinator
+queue/plan-validation/claims admission/asynchronous submission for update and
+acquire requests, `load_claims::conflicts_with`, the `asset_set`
 tracking/publisher, the detail recipe graph/definition/load plan, and the
 internal `asset_slot_set` forwarding. The manager state couples the recipe graph
 and slots under one mutex, with the registry owning producer implementations.
+Successful update and acquire commits publish produced values and advance the
+generation; `asset_set::update` sees them.
 
-Declared but not implemented: `erase_node`. Remaining placeholders: the
-`manager::acquire` background asset load task and handle, recipe
-source/priority/hash/import/stage, recipe payload evaluation, and asset-data
-reaping. Recipe plan building, claim admission, wavefront producer execution,
-commit-time publication, generation advancement, cancellation, and progress are
-implemented. The manager does not publish
-asset data yet, so `asset_set::update` currently applies no changes and every
-tracked URI stays null. A load plan is one atomic failure domain; multi-closure
-refinement is tracked in `docs/todo.md`.
+Declared but not implemented: `erase_node` and `reload` requests (they complete
+with `operation_not_supported`). Remaining placeholders: recipe
+source/priority/hash and stage, recipe payload evaluation, and asset-data
+reaping. A load plan is one atomic failure domain; multi-closure refinement is
+tracked in `docs/todo.md`.
 
 `runtime` is a real dependency for the typed `runtime::execution::handle<R, E>`
 used by acquire and recipe updates; the producer interface also names
@@ -397,6 +447,12 @@ cmake --build /tmp/cyberverse-resource-test
 ctest --test-dir /tmp/cyberverse-resource-test --output-on-failure
 ```
 
+The default build resolves Boost (headers for Boost.Describe and `Boost::json`)
+through `find_package(Boost CONFIG COMPONENTS json)`; point
+`CMAKE_PREFIX_PATH`/`Boost_ROOT` at the installation when it is not on the
+default search path. Set `-DCYBERVERSE_RESOURCE_WITH_JSON=OFF` to build without
+Boost.JSON; set both `-DCYBERVERSE_RESOURCE_WITH_JSON=OFF
+-DCYBERVERSE_RESOURCE_WITH_FORMAT_DECODER=OFF` for a core-only build.
 Tests and benchmarks must be built and run under `/tmp`, never inside the
 repository. The `cyberverse_resource_rtti_free_probe` OBJECT target additionally
 compiles the public headers with RTTI disabled, which pins the "no RTTI"

@@ -18,8 +18,8 @@ target_include_directories(cyberverse_resource_static_lib PUBLIC ../src)
 # holds the wavefront producer execution. Node erasure (`erase_node`) is still
 # declared on the internal base but not implemented; dependency-closure
 # extraction (`build_sub_graph`) and subgraph merge (`merge_sub_graph`) are
-# implemented. The acquire-driven background load and reaping are still
-# placeholders.
+# implemented for update and acquire requests; asset-data reaping and reload
+# requests are still placeholders.
 # runtime supplies execution::handle and stdexec; the detail producer interface
 # directly names stdexec::task, but resource still does not use scope_handle.
 set(
@@ -30,11 +30,14 @@ set(
   cyberverse/resource/asset_set.hpp
   cyberverse/resource/detail/asset_slot.hpp
   cyberverse/resource/detail/uri_syntax.hpp
+  cyberverse/resource/desc/format.hpp
+  cyberverse/resource/desc/format_decoder.hpp
+  cyberverse/resource/desc/format_error.hpp
+  cyberverse/resource/desc/recipe.hpp
   cyberverse/resource/error.hpp
   cyberverse/resource/kind.hpp
   cyberverse/resource/manager.hpp
   cyberverse/resource/producer_base.hpp
-  cyberverse/resource/recipe_desc.hpp
   cyberverse/resource/detail/asset_slot_set.hpp
   cyberverse/resource/detail/load_claims.hpp
   cyberverse/resource/detail/load_coordinator.hpp
@@ -57,7 +60,8 @@ set(
 # manager.cpp, asset_lease.cpp, asset_set.cpp, detail/load_claims.cpp,
 # detail/load_coordinator.cpp, detail/load_plan_build.cpp,
 # detail/load_plan.cpp, detail/producer_registry.cpp, detail/recipe_definition.cpp,
-# and detail/recipe_graph.cpp hold the out-of-line data-model code.
+# detail/recipe_graph.cpp, and desc/recipe.cpp hold the out-of-line data-model
+# code. desc/recipe.cpp owns the producer-parameter source staging factory.
 set(
   SOURCE_FILES
   cyberverse/resource/asset_lease.cpp
@@ -67,8 +71,9 @@ set(
   cyberverse/resource/detail/load_executor.cpp
   cyberverse/resource/detail/load_plan_build.cpp
   cyberverse/resource/asset_set.cpp
+  cyberverse/resource/desc/format_error.cpp
   cyberverse/resource/error.cpp
-  cyberverse/resource/io.cpp
+  cyberverse/resource/desc/recipe.cpp
   cyberverse/resource/detail/producer_registry.cpp
   cyberverse/resource/manager.cpp
   cyberverse/resource/detail/recipe_graph.cpp
@@ -85,3 +90,68 @@ find_package(Threads REQUIRED)
 # a real public dependency. Runtime resolves its own dependencies (stdexec) and
 # is resolved by cmake/engine_dep_runtime.cmake.
 target_link_libraries(cyberverse_resource_static_lib PUBLIC Threads::Threads cyberverse::runtime::static_lib)
+
+# Optional typed description-format decoder. The core library stays free of
+# Boost; consumers that decode producer parameters link this target and all
+# enabled format targets. Header-only: the decoder is a template over the
+# producer's parameter type. Boost.Describe supplies the member descriptors.
+if(CYBERVERSE_RESOURCE_WITH_FORMAT_DECODER)
+  add_library(cyberverse_resource_format_decoder INTERFACE)
+  add_library(cyberverse::resource::format_decoder ALIAS cyberverse_resource_format_decoder)
+  target_include_directories(
+    cyberverse_resource_format_decoder
+    INTERFACE
+    "${PROJECT_BINARY_DIR}"
+  )
+  target_link_libraries(
+    cyberverse_resource_format_decoder
+    INTERFACE
+    cyberverse::resource::static_lib
+    ${CYBERVERSE_BOOST_HEADERS}
+  )
+endif()
+
+if(CYBERVERSE_RESOURCE_WITH_JSON)
+  # Shared, Boost-free import diagnostics. Format adapters link this target so
+  # JSON/YAML/XML imports report through one error category and result type.
+  add_library(
+    cyberverse_resource_format_import
+    STATIC
+    cyberverse/resource/desc/format/recipe_import.cpp
+    cyberverse/resource/desc/format/recipe_import.hpp
+  )
+  add_library(cyberverse::resource::format_import ALIAS cyberverse_resource_format_import)
+  target_link_libraries(
+    cyberverse_resource_format_import
+    PUBLIC
+    cyberverse::resource::static_lib
+  )
+
+  # Header-only JSON reader used by the typed decoder. It carries Boost.JSON as
+  # a public dependency because params_decoder<T> instantiates json_reader.
+  add_library(cyberverse_resource_format_json INTERFACE)
+  add_library(cyberverse::resource::format_json ALIAS cyberverse_resource_format_json)
+  target_link_libraries(
+    cyberverse_resource_format_json
+    INTERFACE
+    cyberverse::resource::format_decoder
+    Boost::json
+  )
+
+  # JSON recipe adapter: whole-document parsing and file/string/stream entry
+  # points. Only consumers that import JSON link this target.
+  add_library(
+    cyberverse_resource_recipe_json
+    STATIC
+    cyberverse/resource/desc/format/json/recipe_json.cpp
+    cyberverse/resource/desc/format/json/recipe_json.hpp
+    cyberverse/resource/desc/format/json/json_reader.hpp
+  )
+  add_library(cyberverse::resource::recipe_json ALIAS cyberverse_resource_recipe_json)
+  target_link_libraries(
+    cyberverse_resource_recipe_json
+    PUBLIC
+    cyberverse::resource::format_json
+    cyberverse::resource::format_import
+  )
+endif()

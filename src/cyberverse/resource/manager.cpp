@@ -2,7 +2,7 @@
  * @file manager.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Implementation of manager asset operations and recipe upsert
- * @version 0.6
+ * @version 0.8
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -30,12 +30,11 @@ namespace resource {
 
 namespace {
 
-using update_result_type = std::expected<void, std::error_code>;
-using update_handle_type = runtime::execution::handle<update_result_type>;
+using load_result_type = std::expected<void, std::error_code>;
 
 /** @brief Build an attached handle already completed with @p result. */
-[[nodiscard]] update_handle_type make_completed_update(update_result_type result) {
-  auto [handle, state] = runtime::execution::create_handle_and_state<update_result_type>();
+[[nodiscard]] manager::load_handle_type make_completed_load(load_result_type result) {
+  auto [handle, state] = runtime::execution::create_handle_and_state<load_result_type>();
   state->set_value(std::move(result));
   return handle;
 }
@@ -54,33 +53,51 @@ std::size_t manager::asset_use_count(uri target) const {
   return state_.slots.use_count(target);
 }
 
-std::tuple<asset_lease, runtime::execution::handle<>> manager::acquire(uri target) {
+std::tuple<asset_lease, manager::load_handle_type> manager::acquire(uri target) {
   asset_lease lease;
+  bool needs_load = false;
+
+  const auto attach = [&](const std::shared_ptr<detail::asset_slot>& slot_entry) {
+    lease.add(target, slot_entry);
+    needs_load = detail::asset_slot_set::data_of(slot_entry) == nullptr;
+  };
+
+  bool found = false;
   {
     std::shared_lock lock(state_.mutex);
     auto slot_entry = state_.slots.find(target);
     if (slot_entry != nullptr) {
-      lease.add(target, slot_entry);
-      return { std::move(lease), runtime::execution::handle<>{} };
+      found = true;
+      attach(slot_entry);
     }
   }
 
-  // The slot is missing, so the insert needs the write lock. The released
-  // shared lock was held only for the failed lookup; no demand exists for this
-  // target yet, so a concurrent reaping pass may have done anything in between
-  // and the insert below is still correct.
-  std::unique_lock lock(state_.mutex);
-  lease.add(target, state_.slots.find_or_create(target));
+  if (!found) {
+    // The slot is missing, so the insert needs the write lock. The released
+    // shared lock was held only for the failed lookup; no demand exists for
+    // this target yet, so a concurrent reaping pass may have done anything in
+    // between and the insert below is still correct.
+    std::unique_lock lock(state_.mutex);
+    attach(state_.slots.find_or_create(target));
+  }
 
-  // The background load task is not implemented in this stage. The observer is
-  // intentionally unattached until the load pass starts producing operations.
-  // TODO(asset-load): submit the asset load through the scheduler and attach
-  // this handle to its completion; currently the returned observer is empty.
-  return { std::move(lease), runtime::execution::handle<>{} };
+  if (!needs_load) {
+    return { std::move(lease), make_completed_load({}) };
+  }
+
+  // The state lock is released before submission: coordinator admission
+  // derives the acquire plan under that same lock on this thread.
+  return { std::move(lease), submit_acquire({ target }) };
 }
 
-std::tuple<asset_lease, runtime::execution::handle<>> manager::acquire(std::span<const uri> targets) {
+std::tuple<asset_lease, manager::load_handle_type> manager::acquire(std::span<const uri> targets) {
+  if (targets.empty()) {
+    return { asset_lease{}, manager::load_handle_type{} };
+  }
+
   asset_lease lease;
+  std::vector<uri> needs_load;
+  needs_load.reserve(targets.size());
 
   std::size_t index = 0;
   {
@@ -95,33 +112,46 @@ std::tuple<asset_lease, runtime::execution::handle<>> manager::acquire(std::span
         break;
       }
       lease.add(target, slot_entry);
+      if (detail::asset_slot_set::data_of(slot_entry) == nullptr) {
+        needs_load.push_back(target);
+      }
     }
   }
 
-  if (index == targets.size()) {
-    return { std::move(lease), runtime::execution::handle<>{} };
-  }
-
-  // Continue under the write lock from the first miss. The demand references
-  // taken above keep their slots out of the reaping pass, so the hand-off is
-  // safe; the remaining targets may need insertion. Duplicates of already
-  // leased URIs are skipped because the lease is keyed by URI.
-  std::unique_lock lock(state_.mutex);
-  for (; index < targets.size(); ++index) {
-    const uri target = targets[index];
-    if (lease.contains(target)) {
-      continue;
+  if (index < targets.size()) {
+    // Continue under the write lock from the first miss. The demand references
+    // taken above keep their slots out of the reaping pass, so the hand-off is
+    // safe; the remaining targets may need insertion. Duplicates of already
+    // leased URIs are skipped because the lease is keyed by URI.
+    std::unique_lock lock(state_.mutex);
+    for (; index < targets.size(); ++index) {
+      const uri target = targets[index];
+      if (lease.contains(target)) {
+        continue;
+      }
+      auto slot_entry = state_.slots.find_or_create(target);
+      lease.add(target, slot_entry);
+      if (detail::asset_slot_set::data_of(slot_entry) == nullptr) {
+        needs_load.push_back(target);
+      }
     }
-    lease.add(target, state_.slots.find_or_create(target));
   }
 
-  // As in the single-URI overload, the load task is a documented placeholder.
-  // TODO(asset-load): submit the bulk asset load and attach the returned handle.
-  return { std::move(lease), runtime::execution::handle<>{} };
+  if (needs_load.empty()) {
+    return { std::move(lease), make_completed_load({}) };
+  }
+  return { std::move(lease), submit_acquire(std::move(needs_load)) };
+}
+
+manager::load_handle_type manager::submit_acquire(std::vector<uri> targets) {
+  detail::load_request request;
+  request.kind = detail::load_request_kind::acquire;
+  request.targets = std::move(targets);
+  return coordinator_->spawn_load(std::move(request));
 }
 
 std::expected<detail::recipe_definition, std::error_code>
-manager::make_recipe_definition(const recipe_desc& description) const {
+manager::make_recipe_definition(const desc::recipe& description) const {
   const auto target = make_uri(description.uri_text);
   if (!target) {
     return std::unexpected(target.error());
@@ -138,7 +168,7 @@ manager::make_recipe_definition(const recipe_desc& description) const {
 
   std::vector<detail::recipe_definition::dependency_type> dependencies;
   dependencies.reserve(description.dependencies.size());
-  for (const recipe_desc::dependency_type& dependency : description.dependencies) {
+  for (const desc::recipe_dependency& dependency : description.dependencies) {
     const auto dependency_uri = make_uri(dependency.uri);
     if (!dependency_uri) {
       return std::unexpected(dependency_uri.error());
@@ -149,8 +179,25 @@ manager::make_recipe_definition(const recipe_desc& description) const {
     dependencies.push_back({ .name = dependency.name, .uri = *dependency_uri });
   }
 
+  // Source parameters come from the wire/import layer and are decoded by the
+  // producer resolved above. Binding here keeps producer resolution to exactly
+  // one boundary and guarantees every definition stores decoded parameters.
+  auto params = producers_.bind_params(*producer, description.producer);
+  if (!params) {
+    return std::unexpected(params.error());
+  }
+
   detail::recipe_definition definition{
-    *target, description.kind, description.role, std::move(dependencies), producer, description.producer,
+    *target,
+    description.kind,
+    description.role,
+    std::move(dependencies),
+    producer,
+    desc::producer{
+        .id = description.producer.id,
+        .version = description.producer.version,
+        .params = std::move(*params),
+    },
   };
 
   std::vector<producer_base::input_declaration_type> declarations;
@@ -166,20 +213,19 @@ manager::make_recipe_definition(const recipe_desc& description) const {
   return std::move(definition);
 }
 
-runtime::execution::handle<std::expected<void, std::error_code>>
-manager::spawn_upsert_recipe(std::span<const recipe_desc> descriptions) {
+manager::load_handle_type manager::spawn_upsert_recipe(std::span<const desc::recipe> descriptions) {
   if (descriptions.empty()) {
-    return make_completed_update({});
+    return make_completed_load({});
   }
 
   detail::load_request request;
   request.kind = detail::load_request_kind::update;
   request.definitions.reserve(descriptions.size());
 
-  for (const recipe_desc& description : descriptions) {
+  for (const desc::recipe& description : descriptions) {
     auto definition = make_recipe_definition(description);
     if (!definition) {
-      return make_completed_update(std::unexpected(definition.error()));
+      return make_completed_load(std::unexpected(definition.error()));
     }
     request.definitions.push_back(std::make_shared<const detail::recipe_definition>(std::move(*definition)));
   }

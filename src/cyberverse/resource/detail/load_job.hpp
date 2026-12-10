@@ -2,7 +2,7 @@
  * @file load_job.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief One admitted loading job owned by the load coordinator
- * @version 0.2
+ * @version 0.3
  * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026

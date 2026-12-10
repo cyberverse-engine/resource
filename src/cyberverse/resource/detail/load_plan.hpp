@@ -2,7 +2,7 @@
  * @file load_plan.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Immutable executable snapshot for one recipe loading operation
- * @version 0.1
+ * @version 0.2
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -29,16 +29,17 @@ namespace detail {
  *
  * A plan owns a complete dependency-closed `recipe_graph` snapshot and the
  * values already materialized for its read-only inputs. It is built for an
- * update or forced-reload operation, then consumed without consulting the live
- * graph or the manager: the subgraph carries definitions for every node in
+ * update or acquire operation (a forced reload will follow the same shape),
+ * then consumed without consulting the live graph or the manager: the subgraph carries definitions for every node in
  * the closure (commit applies the whole subgraph), and the input map keeps the
  * exact `asset_data` instances alive through `shared_ptr`. Each definition
  * records its output `kind` and its named dependencies; the node adjacency and
  * the definition must agree on both the names and the dependency URIs.
  *
  * Node sets:
- * - `dirty_nodes()` are the nodes the operation actually needs to evaluate
- *   (changed/forced nodes plus their transitive dependents).
+ * - `dirty_nodes()` are the roots the operation was requested to evaluate: a
+ *   changed recipe plus its transitive dependents for an update, or the
+ *   missing acquire targets only for an acquire (never reverse dependents).
  * - `load_nodes()` are all nodes that must be produced by this plan: the dirty
  *   nodes plus read-only closure nodes whose output is not materialized yet.
  *   It is always a superset of the dirty set.

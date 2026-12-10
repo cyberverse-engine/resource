@@ -11,9 +11,9 @@
 #pragma once
 
 #include <cstddef>
-#include <iosfwd>
 #include <iterator>
 #include <optional>
+#include <ostream>
 #include <string_view>
 
 namespace cyberverse {
@@ -167,7 +167,7 @@ inline constexpr std::size_t kind_count = std::size(all_kinds);
  * @param value Kind to write
  * @return @p stream
  */
-std::ostream& operator<<(std::ostream& stream, kind value);
+inline std::ostream& operator<<(std::ostream& stream, kind value) { return stream << to_string(value); }
 
 } // namespace resource
 } // namespace cyberverse

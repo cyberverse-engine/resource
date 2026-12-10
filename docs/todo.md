@@ -4,9 +4,9 @@
 >
 > 命名说明：当前代码中的不可变值类型是 `asset_data`（kind/create_by/legacy int 元数据/impl，**不保存 generation**），每 URI 的内部槽是 `detail::asset_slot`；manager 在 `slots_` 中持有 `shared_ptr<detail::asset_slot>`，其 `data_` 指向当前发布的 `asset_data`。本文以下讨论中的 `instance` 指未来的发布包装概念（若沿用当前命名，就是 terminal `asset_data` + manager 表级 generation epoch），当前代码中不存在 `instance` 类型。
 >
-> 本文汇总最近几轮关于 recipe graph、`recipe_desc` 创建与序列化、intermediate 缓存、`any_value`、dataflow 锁、manager 大锁与 load-gated commit 的讨论。当前实现仍是设计阶段：已完成 detail 化，公开面只保留 asset/manager、`recipe_desc` 与 `producer_base`。manager 私有持有嵌套 `manager::state`（`detail::recipe_graph` + `detail::asset_slot_set` + 同一把 state mutex）并持有 `detail::producer_registry` 与 manager-owned `detail::load_coordinator`，manager 的 `asset_contains`/`asset_generation`/`asset_use_count` 已改名并转发。recipe graph/definition/load plan 全部 detail；`detail::load_plan` 保存完整 sub graph、pinned asset_data、dirty/load、dependency-first order，并要求每个子图节点有 definition。`detail::load_request`/`load_claims`/`load_job`/`load_coordinator` 与公开 `producer_base`、`detail::producer_registry` 已存在：coordinator 实现 spawn_load 入队、pump 最终图校验与 claims admission、波前 producer 执行、on_job_finished 成功后 graph commit/发布/generation 推进，以及取消与进度；`load_claims::conflicts_with`/`derive_load_claims` 用于 admission；`detail::load_executor` 按依赖深度分波并发执行。recipe_desc 的独特类型已嵌套，dependencies 为命名 `{name, uri}`，recipe_desc/definition 都带 kind，producer 输入为 `{name, data}`。manager 已实现 `producer_registry` 与 `spawn_upsert_recipe`（recipe_desc → definition、提交 load_request、handle 返回），以及 coordinator 的波前执行、发布与 generation 推进；`manager::acquire` 的后台加载仍未接入。尚未实现 recipe source/priority、JSON adapter/stage、recipe payload、缓存或事务回滚。相关现状见 [resource_model.md](resource_model.md)、[uri.md](uri.md) 以及 [recipe_desc.hpp](../src/cyberverse/resource/recipe_desc.hpp)、[detail/asset_slot_set.hpp](../src/cyberverse/resource/detail/asset_slot_set.hpp)、[detail/recipe_definition.hpp](../src/cyberverse/resource/detail/recipe_definition.hpp)、[detail/recipe_node.hpp](../src/cyberverse/resource/detail/recipe_node.hpp)、[detail/recipe_graph.hpp](../src/cyberverse/resource/detail/recipe_graph.hpp)、[detail/load_plan.hpp](../src/cyberverse/resource/detail/load_plan.hpp)、[detail/load_coordinator.hpp](../src/cyberverse/resource/detail/load_coordinator.hpp)、[producer_base.hpp](../src/cyberverse/resource/producer_base.hpp)、[manager.hpp](../src/cyberverse/resource/manager.hpp)、[asset_set.hpp](../src/cyberverse/resource/asset_set.hpp)。
+> 本文汇总最近几轮关于 recipe graph、`desc::recipe` 创建与序列化、intermediate 缓存、`any_value`、dataflow 锁、manager 大锁与 load-gated commit 的讨论。当前实现仍是设计阶段：已完成 detail 化，公开面只保留 asset/manager、`desc::recipe` 与 `producer_base`。manager 私有持有嵌套 `manager::state`（`detail::recipe_graph` + `detail::asset_slot_set` + 同一把 state mutex）并持有 `detail::producer_registry` 与 manager-owned `detail::load_coordinator`，manager 的 `asset_contains`/`asset_generation`/`asset_use_count` 已改名并转发。recipe graph/definition/load plan 全部 detail；`detail::load_plan` 保存完整 sub graph、pinned asset_data、dirty/load、dependency-first order，并要求每个子图节点有 definition。`detail::load_request`/`load_claims`/`load_job`/`load_coordinator` 与公开 `producer_base`、`detail::producer_registry` 已存在：coordinator 实现 spawn_load 入队、pump 最终图校验与 claims admission、波前 producer 执行、on_job_finished 成功后 graph commit/发布/generation 推进，以及取消与进度；`load_claims::conflicts_with`/`derive_load_claims` 用于 admission；`detail::load_executor` 按依赖深度分波并发执行。desc::recipe 的 helper 类型已释放到 desc namespace，dependencies 为命名 `{name, uri}`，desc::recipe/definition 都带 kind，producer 输入为 `{name, data}`。manager 已实现 `producer_registry` 与 `spawn_upsert_recipe`（desc::recipe → definition、提交 load_request、handle 返回），以及 coordinator 的波前执行、发布与 generation 推进；`manager::acquire` 已接入按需加载（缺数据目标提交 acquire request，已发布目标直接完成），`detail/load_plan_build` 新增 acquire plan 派生，update/acquire 的成功 commit 都会发布。尚未实现 recipe source/priority、JSON adapter/stage、recipe payload、缓存或事务回滚。相关现状见 [resource_model.md](resource_model.md)、[uri.md](uri.md) 以及 [desc/recipe.hpp](../src/cyberverse/resource/desc/recipe.hpp)、[detail/asset_slot_set.hpp](../src/cyberverse/resource/detail/asset_slot_set.hpp)、[detail/recipe_definition.hpp](../src/cyberverse/resource/detail/recipe_definition.hpp)、[detail/recipe_node.hpp](../src/cyberverse/resource/detail/recipe_node.hpp)、[detail/recipe_graph.hpp](../src/cyberverse/resource/detail/recipe_graph.hpp)、[detail/load_plan.hpp](../src/cyberverse/resource/detail/load_plan.hpp)、[detail/load_coordinator.hpp](../src/cyberverse/resource/detail/load_coordinator.hpp)、[producer_base.hpp](../src/cyberverse/resource/producer_base.hpp)、[manager.hpp](../src/cyberverse/resource/manager.hpp)、[asset_set.hpp](../src/cyberverse/resource/asset_set.hpp)。
 
-一句话摘要：**recipe 配置与运行时数据分层；`recipe_desc`/`recipe_source_update` 经 stage 编译成候选子图；recipe hash 已决定不做；revision/generation 是配置/发布身份；中间产物存内容寻址的 `any_value` 全局缓存；subgraph 执行使用 dataflow 锁固定输入/输出值；graph 和 instances 由 manager 大锁在 commit 时原子切换；失败不改变旧 graph/instances，只留下可重试的 hash 化缓存。**
+一句话摘要：**recipe 配置与运行时数据分层；`desc::recipe`/`recipe_source_update` 经 stage 编译成候选子图；recipe hash 已决定不做；revision/generation 是配置/发布身份；中间产物存内容寻址的 `any_value` 全局缓存；subgraph 执行使用 dataflow 锁固定输入/输出值；graph 和 instances 由 manager 大锁在 commit 时原子切换；失败不改变旧 graph/instances，只留下可重试的 hash 化缓存。**
 
 ---
 
@@ -59,8 +59,8 @@ asset_slot::data_ / manager published table
 - **manager 大锁**：同时保护 recipe graph 与 published asset_data 表的锁；本文按“一个 `shared_mutex`/事务锁”理解。
 - **speculative cache entry**：来自未 commit/已放弃事务、当前没有 pin 的缓存条目，淘汰优先级低于已提交数据。
 - **recipe source / source update**：一个配置来源（文件/包）及其完整声明集合；source update 用新声明集合替换旧集合，从而支持删除/重命名/diff。
-- **recipe_desc**：公开 recipe 描述；包含 uri_text、kind、role、命名 dependencies、嵌套 producer 参数；params 为类型擦除值，JSON 编解码需 producer-specific adapter。
-- **recipe_definition**：recipe_desc 经过 URI 解析/schema 校验/规范化后的内部定义；持有非拥有 `producer_base*` 和类型擦除 producer 参数。
+- **desc::recipe**：公开 recipe 描述；包含 uri_text、kind、role、命名 dependencies、`desc::producer`/`desc::producer_params`；params 为类型擦除值，JSON 编解码需 producer-specific adapter。
+- **recipe_definition**：desc::recipe 经过 URI 解析/schema 校验/规范化后的内部定义；持有非拥有 `producer_base*` 和类型擦除 producer 参数。
 - **stage / recipe_subgraph**：`stage` 是纯函数式的编译步骤，把 source update 相对 base graph 编译成候选子图；`recipe_subgraph` 是不可变候选数据，不修改当前 graph。
 - **producer / loader**：把 recipe 参数变成 `any_value` 的实现；producer id/version 进入 recipe hash，具体参数由注册方校验。
 
@@ -123,14 +123,14 @@ node_hash = H(
 
 ---
 
-## 3. recipe 创建：recipe_desc、序列化与候选子图
+## 3. recipe 创建：desc::recipe、序列化与候选子图
 
 ### 3.1 建议的分层
 
 recipe 创建建议拆成四层，而不是让 JSON/DTO 直接进入 graph：
 
 ```text
-recipe_source_update / recipe_desc        // 公开 recipe 描述；params 类型擦除
+recipe_source_update / desc::recipe        // 公开 recipe 描述；params 类型擦除
         │ parse + schema validation + canonicalization
         ▼
 recipe_definition / recipe_node_desc      // 核心内部表示：uri 已解析、producer 指针已解析、参数已类型擦除
@@ -144,15 +144,15 @@ transaction commit                        // graph delta + terminal instances
 
 原则：
 
-- `recipe_desc` 是**输入 DTO**，可以被序列化/反序列化，但不应该原样存进 recipe graph。
+- `desc::recipe` 是**输入 DTO**，可以被序列化/反序列化，但不应该原样存进 recipe graph。
 - graph 内部存 `recipe_definition`/candidate node：`resource::uri`、kind、role、命名依赖、非拥有 producer 指针、producer 描述、recipe hash 等。
 - `stage` 是**纯函数式编译步骤**：只读 base graph snapshot，返回 `recipe_subgraph` 候选；不原地修改 graph。
 - 真正的 graph/instances 修改发生在 execution 成功后的 manager 大锁 commit 事务中。
 - 解析/校验/stage 失败、执行失败、取消都不会留下半更新的 graph。
 
-### 3.2 `recipe_desc` 类型族
+### 3.2 `desc::recipe` 类型族
 
-> 当前实现（最小集）：`recipe_desc` 已有 `uri_text`、显式 `kind`、`role`、命名依赖 `vector<dependency_type{name, uri}>`、嵌套 `producer_type{id, version, params_type}`；`params_type` 是无 RTTI 的 `shared_ptr<const void>` 类型擦除值，JSON adapter 需通过 producer registry 解码。尚无下文的 source/cache/weight/declaration_path 字段；`recipe_source`、priority、recipe hash/revision 身份、source update 均未实现。
+> 当前实现（最小集）：`desc::recipe` 已有 `uri_text`、显式 `kind`、`role`、命名依赖 `vector<desc::recipe_dependency{name, uri}>`、`desc::producer{id, version, producer_params}`；`producer_params` 是无 RTTI 的 `shared_ptr<const void>` 类型擦除值，分为 empty/decoded/source 三态（source = `desc::recipe_format` + 自包含文本，`from_source()` 暂存，format/text 私有）；source 在 `manager::make_recipe_definition()` 中经 `producer_registry::bind_params()` 交给 producer 的 `load_params()`，由 `desc::params_decoder<T>` 解码；adapter 不依赖 producer registry。JSON adapter（`desc/format/json/recipe_json`）与可选 decoder/JSON target 已实现。尚无下文的 source/cache/weight/declaration_path 字段；`recipe_source`、priority、recipe hash/revision 身份、source update 均未实现。
 
 建议的类型族（命名可调整）：
 
@@ -160,19 +160,19 @@ transaction commit                        // graph delta + terminal instances
 enum class recipe_role : uint8_t { intermediate, terminal };
 enum class recipe_cache_policy : uint8_t { none, normal, expensive };
 
-structure recipe_desc::producer_type {
+structure desc::producer {
   std::string id;
   std::uint32_t version = 1;
-  params_type params;                     // 类型擦除，无 RTTI
+  producer_params params;                     // 类型擦除，无 RTTI
 }
 
-structure recipe_desc {
+structure desc::recipe {
   // wire 层可用 std::string uri_text；核心层解析为 resource::uri
   std::string uri_text;
   resource::kind kind = undefined;
   recipe_role role = intermediate;
-  std::vector<dependency_type> dependencies; // {producer input name, URI text}
-  producer_type producer;
+  std::vector<desc::recipe_dependency> dependencies; // {producer input name, URI text}
+  desc::producer producer;
   recipe_cache_policy cache_policy = normal;
   std::uint64_t weight_hint = 0;           // cache 字节淘汰估算
   std::string declaration_path;            // 可选，仅用于诊断
@@ -183,7 +183,7 @@ structure recipe_source_update {
   std::string content_hash;                // 文件内容 hash，用于并发校验
   std::uint32_t schema_version = 1;
   bool removed = false;                    // 整个 source 被删除
-  std::vector<recipe_desc> recipes;        // 必须能表示该 source 的完整新建/修改/删除集合
+  std::vector<desc::recipe> recipes;        // 必须能表示该 source 的完整新建/修改/删除集合
 }
 
 structure recipe_batch {
@@ -204,24 +204,31 @@ structure recipe_batch {
 - `source_update` 采用**完整声明集合替换**语义：更新一个 source 时，新 recipes 中不存在的旧 URI 即被删除；`removed = true` 表示 source 整体删除。
 - 如果需要支持 multi-source overlay，必须显式引入 layer/overlay 和合并规则；第一版建议保持单 owner。
 
-当前 graph 的边已有 producer 输入 `name` 标签；`recipe_desc.dependencies` 使用 `{name, uri}`，`recipe_definition` 和 graph adjacency 都保留该 name。未来若需要 port 语义或同一 URI 多 name，需要扩展边/依赖结构。
+当前 graph 的边已有 producer 输入 `name` 标签；`desc::recipe.dependencies` 使用 `{name, uri}`，`recipe_definition` 和 graph adjacency 都保留该 name。未来若需要 port 语义或同一 URI 多 name，需要扩展边/依赖结构。
 
 ### 3.3 JSON 序列化与 Boost.JSON 边界
 
 建议把 Boost.JSON 放在**独立 adapter**，而不是让 resource 核心 API 依赖 Boost：
 
 ```text
-cyberverse/resource/recipe_desc.hpp     // 公开 recipe 描述（params 类型擦除，不依赖 Boost）
+cyberverse/resource/desc/recipe.hpp     // 公开 recipe 描述（params 类型擦除，不依赖 Boost）
+cyberverse/resource/desc/format.hpp   // 格式 enum
+cyberverse/resource/desc/format_error.hpp  // typed decode 错误码
+cyberverse/resource/desc/format_decoder.hpp  // 可选 Boost.Describe decoder
 cyberverse/resource/detail/recipe_definition.hpp  // 内部 definition 类型
-cyberverse/resource/recipe_json.hpp     // boost::json 适配器（可选 target/header）
+cyberverse/resource/desc/format/recipe_import.hpp  // 共享 recipe 诊断
+cyberverse/resource/desc/format/json/json_reader.hpp  // params reader
+cyberverse/resource/desc/format/json/recipe_json.hpp  // 可选 JSON importer
 ```
 
 建议：
 
-- 核心 `recipe_desc` 使用普通 C++ 值类型；producer params 已改为 `recipe_desc::producer_type::params_type`（无 RTTI 的 `shared_ptr<const void>` 类型擦除）；JSON adapter 通过 producer registry 的 `load_params` 解码。
-- `recipe_json` adapter 负责 `boost::json` ↔ `recipe_desc`、canonical body hash 输入、schema 校验。
-- 这样不需要序列化的消费者不会拉入 Boost；Boost 的 `value`/`object`/`boost::system::error_code` 不进入核心 API。
-- 如果确实让 `recipe_desc` 直接持有 `boost::json::value`，需要把 Boost 作为 resource 的公共依赖，并明确它不出现在 `resource.hpp` 的伞形头中；代价是构建/ABI/错误类型耦合。
+- 核心 `desc::recipe` 使用普通 C++ 值类型；producer params 分为 empty/decoded/source 三态：decoded 是程序化构造的 typed 值，source 是 adapter 通过 `desc::producer_params::from_source(format, text)` 原样保存的自包含文本 + 格式标签。source 不携带 wire 库类型，adapter 只做结构解析与文本暂存，不查 producer registry。
+- 解码只发生在 `desc::recipe` → `recipe_definition` 转换：`manager::make_recipe_definition()` 按 id 解析 producer 一次，再经 `producer_registry::bind_params()` 调用 producer 的 `load_params(version, const producer_params&)`；producer 用 `desc::params_decoder<T>` 完成 typed 解码。definition 只保存 decoded params，并拒绝 source。`load_params()` 返回 `std::expected<std::shared_ptr<const void>, std::error_code>`，可预期错误码原样透传到 handle；抛异常视为实现缺陷，兜底为 `invalid_argument`。
+- `recipe_json` adapter 负责 `boost::json` ↔ `desc::recipe`、schema 校验与诊断；它不依赖 manager/registry，可独立测试。adapter 位于 `desc/format/json/`，共享诊断在 `desc/format/recipe_import.hpp`；json reader 位于 `desc/format/json/json_reader.hpp`。
+- 这样不需要 typed decoding/import 的消费者不会拉入 Boost；Boost 的 `value`/`object`/`boost::system::error_code` 不进入核心 API。
+- 直接让 `desc::recipe` 持有 `boost::json::value` 的方案已否决：需要把 Boost 作为 resource 的公共依赖，并把 wire 类型塞进核心数据模型。
+- 已定：typed decoding 基于 Boost.Describe（public 成员，缺失字段保留默认值，未知字段拒绝）；`desc::params_decoder<T>{}.decode` 只做格式分派，`decode_value(reader, value)` 是库/生产者可特化的策略点；字符串枚举、数字范围检查、vector/map/optional/string 已内建。格式开关是全局构建配置（`desc/format_config.hpp`），未启用的格式返回 `unsupported_format`。
 
 JSON 结构示例：
 
@@ -267,15 +274,15 @@ canonicalization/hash 输入：
 - `source_id`、文件路径、空白、注释、cache policy/weight、declaration_path 不进入 value hash。
 - `schema_version`、producer id/version、规范化 params、依赖 hash、URI 进入 recipe hash。
 - canonicalization 必须由唯一实现（adapter 或核心 canonical writer）提供，避免 graph 和 cache 算出不同 hash。
-- 重复 JSON key 的处理要明确：拒绝或规范化后保留，不能依赖 boost::json 的默认行为而不写契约。
+- 重复 JSON key：Boost.JSON DOM 解析把重复 key 折叠为最后一个值，当前 importer 没有检测；已记录 TODO，需要在 schema 要求拒绝时加 SAX/重复 key 检查。
 
-producer params 的表示有几种选择：
+producer params 的表示方案：
 
-1. **核心保存类型擦除 params**：当前选择 `recipe_desc::producer_type::params_type`（`shared_ptr<const void>`，无 RTTI）；graph 不解析具体参数，producer 的 validate/execute 校验实际类型；JSON 解码由 producer registry 的 load_params 转发，核心不依赖 Boost。
-2. **核心保存类型擦除的 `recipe_params`**：由 producer 注册方提供 parse/validate；适合强类型 producer。
-3. **核心直接保存 `boost::json::value`**：最简单，但把 Boost 带入核心 API。
+1. **两阶段绑定（当前选择）**：`producer_params` 是无 RTTI 的 `shared_ptr<const void>` 类型擦除槽，外加 empty/decoded/source 状态；程序化构造走 decoded，wire adapter 走 `from_source(format, text)`；`manager::make_recipe_definition()` 中的 `producer_registry::bind_params()` 是唯一解码点；producer 的 `load_params(version, const producer_params&)` 通过 `desc::params_decoder<T>`（Boost.Describe）解码，返回 `std::expected<std::shared_ptr<const void>, std::error_code>`，错误码透传到 handle。
+2. **核心直接保存 `boost::json::value`**：已否决；把 Boost 带入核心公共 API/ABI，且没有消除“何时解码”的问题。
+3. **独立 wire DTO**：`recipe_wire` + bind 到 `desc::recipe`；分层更严格，但多一套公开类型，与“`desc::recipe` 是唯一公开 recipe 描述”冲突；暂不采用。
 
-推荐 1 或 2；graph 只做结构/schema 校验，具体参数由 producer validator 负责。
+graph 只做结构/schema 校验，具体参数由 producer 的 `load_params()`/validator 负责。
 
 ### 3.4 `recipe_graph` 的 stage 接口与候选子图
 
@@ -343,7 +350,7 @@ stage 的候选数据必须足以构建 execution plan 和 commit；commit 不�
 ### 3.5 时序与线程位置
 
 ```text
-1. IO/parse：读取 source 文件，解析成 recipe_source_update/recipe_desc
+1. IO/parse：读取 source 文件，解析成 recipe_source_update/desc::recipe
 2. 规范化/转换：URI 解析、schema 校验、canonical body、body hash
 3. stage：基于 base snapshot，diff source ownership、解析依赖、
    计算传递 node hash、校验 DAG/role/owner，产出 recipe_subgraph
@@ -396,29 +403,29 @@ stage 的候选数据必须足以构建 execution plan 和 commit；commit 不�
 ### 3.7 与前面架构的衔接
 
 - **recipe hash**：stage 时根据 desc + dependency hashes 计算；commit 后 graph 节点保留该 hash；cache/dataflow 使用它。
-- **any_value**：execution 产出 any_value；recipe_desc 本身不进入 any_value。
-- **cache**：中间产物 cache key 来自 `(uri, node_hash)`；recipe_desc 不参与 cache 命中判断，只有 hash 参与。
+- **any_value**：execution 产出 any_value；desc::recipe 本身不进入 any_value。
+- **cache**：中间产物 cache key 来自 `(uri, node_hash)`；desc::recipe 不参与 cache 命中判断，只有 hash 参与。
 - **dataflow 锁**：stage 输出 hash/read-write set；execution 前按 `(uri, hash)` 加锁。
 - **gated commit**：stage 候选在 execution 成功后才 commit；失败不影响当前 graph。
-- **revision/generation**：graph node revision 在 commit 时分配；terminal instance generation 在 commit 时分配；recipe_desc/stage 不分配 revision。
+- **revision/generation**：graph node revision 在 commit 时分配；terminal instance generation 在 commit 时分配；desc::recipe/stage 不分配 revision。
 - **source 删除**：由 source update 的完整声明集合推导；commit 时移除节点、更新依赖；正在使用的旧 instance 保持 last-known-good。
 - **未执行节点**：其 recipe 变更可以随 batch commit；之后加载失败是普通失败（gated 范围决定）。
 - **manual asset**：当前依赖只允许 recipe 节点；manual asset 的 value identity 仍待定。
-- **dependency name**：当前已用 name 区分 producer 输入；若需要 port/通道语义或同一 URI 多 name，需要扩展 recipe_desc、definition 与 graph edge。
+- **dependency name**：当前已用 name 区分 producer 输入；若需要 port/通道语义或同一 URI 多 name，需要扩展 desc::recipe、definition 与 graph edge。
 
 ### 3.8 本部分待定问题
 
-1. **Boost 依赖边界**：核心 `recipe_desc` 是否直接持有 `boost::json::value`，还是使用独立 `recipe_json` adapter。建议 adapter 独立，核心不依赖 Boost。
-2. **producer params 类型**：已选择无 RTTI 类型擦除值；graph/definition 只保存和传递，producer 按 version 校验类型；不再采用通用 canonical JSON/字节。
+1. **Boost 依赖边界**：已定：核心/`desc::recipe` 不持有 `boost::json` 类型；可选 `format_decoder` 使用 Boost.Describe，`format_json`/`recipe_json` 使用 Boost.JSON，核心 target 不链接 Boost。
+2. **producer params 类型**：已定：无 RTTI 类型擦除 + empty/decoded/source 三态；graph/definition 只保存 decoded；`from_source(format, text)` 暂存，producer 的 `load_params(version, const producer_params&)` 通过 `desc::params_decoder<T>` 解码，format/text 私有。
 3. **URI 表示**：wire 层用字符串、核心层解析为 `resource::uri`；转换失败的诊断要保留 JSON path。
-4. **stage 输入粒度**：单个 `recipe_desc`、source update、batch，还是三者都支持；建议以 source/batch 为主，因为需要 ownership/removal 语义。
+4. **stage 输入粒度**：单个 `desc::recipe`、source update、batch，还是三者都支持；建议以 source/batch 为主，因为需要 ownership/removal 语义。
 5. **`recipe_subgraph` 输出粒度**：只包含变更节点，还是同时包含完整 execution closure；建议分开表达 graph delta 与 execution plan/read-write set。
 6. **source 删除/重命名**：重命名 source 但 recipe 内容相同是否算 ownership transfer 而不 bump hash/revision；建议按内容 hash 判断。
 7. **重复 URI / 多 source 声明**：保持单 owner、冲突失败，还是引入 overlay；建议先单 owner。
 8. **dependency name/port**：当前边已有 name；若 producer 需要端口/通道语义或同一 URI 多 name，需要扩展 dependency 结构。
 9. **stage 阶段的 producer 校验**：是否要求 producer 注册表可用；如果不校验，未执行节点会带着未知 producer 进入 graph。
 10. **错误模型**：新增 `recipe_errc`/诊断类型，还是复用现有 `errc`；建议独立，保留 URI 错误码不变。
-11. **公共 API**：当前决定只 `recipe_desc` 公开，recipe graph/definition/subgraph/load 全部 detail；manager 不暴露 recipe graph，未来是否需要 `manager::stage_recipes`/`recipe_registry` 接口再评估。
+11. **公共 API**：当前决定只 `desc::recipe` 公开，recipe graph/definition/subgraph/load 全部 detail；manager 不暴露 recipe graph，未来是否需要 `manager::stage_recipes`/`recipe_registry` 接口再评估。
 12. **schema 版本迁移**：schema 版本升级策略、旧字段处理、未知字段拒绝/忽略。
 13. **canonicalization 细节**：JSON 数字/对象顺序/重复 key 的规范化规则必须在 adapter 中固定，否则 node hash 不稳定。
 
@@ -900,9 +907,9 @@ dataflow value locks
 
 - 私有 `manager::state` + `detail::asset_slot_set` 已实现：graph/slots 同一把 state mutex，slot 查找/创建/计数/generation 由 slot set 承接，manager 方法转发；manager 公开方法改名为 `asset_contains`/`asset_generation`/`asset_use_count`。manager 另持有已实现的 `detail::producer_registry`。
 - detail `recipe_graph` 有带 name 的 DAG 依赖边、edge_count、节点查询、环/重复 name/重复边拒绝、`for_each_node` 和可选 `recipe_definition` payload；没有 revision/hash、source、role 的图级校验、节点删除实现、candidate snapshot。`build_sub_graph`（返回 owned graph）与 `merge_sub_graph` 已实现；`erase_node` 只有声明。
-- 已有最小 `recipe_desc` DTO（公开）与不可变 `detail::recipe_definition`（detail；持有非拥有 producer_base* 和 producer_desc）；`manager::spawn_upsert_recipe` 已实现 `recipe_desc` → definition、URI/kind/producer 预校验并提交 request；coordinator 实现最终图依赖/环校验、claims admission、波前 producer 执行、取消/进度与成功 graph commit；`load_claims::conflicts_with` 用于 admission；已有 `detail::load_plan`：完整 sub graph 快照、pinned asset_data 输入、dirty/load 集合、dependency-first order、所有子图节点 definition 校验。已实现 graph → load_plan builder、`detail::load_executor` 波前执行、claim admission 与 commit-time publication/generation；`recipe_source_update`/`recipe_json`/stage/完整候选子图、source/priority/hash、节点删除仍未实现。
-- `load_coordinator` 已接入 manager，实现队列/最终图校验/claims admission/波前执行/取消/进度/成功 graph commit；plan/claims 派生与 producer 执行由 `detail::load_executor` 承担；`producer_base` 已公开、`producer_registry` 已实现（id→unique_ptr）；load plan 整体仍是单 failure domain，多 `load_closure`/独立失败域与共享 produced intermediate 节点的语义尚未实现（见 §8.3）。
-- `manager` 有 acquire/get/compute_updates/asset_contains/asset_generation/asset_use_count 与 `spawn_upsert_recipe`；recipe upsert 已走 coordinator 的波前执行与发布；acquire 触发的后台加载仍是占位；没有 cache、dataflow 锁。
+- 已有最小 `desc::recipe` DTO（公开）与不可变 `detail::recipe_definition`（detail；持有非拥有 producer_base* 和 producer_desc）；`manager::spawn_upsert_recipe` 已实现 `desc::recipe` → definition、URI/kind/producer 预校验、source params 绑定并提交 request；coordinator 实现最终图依赖/环校验、claims admission、波前 producer 执行、取消/进度与成功 graph commit；`load_claims::conflicts_with` 用于 admission；已有 `detail::load_plan`：完整 sub graph 快照、pinned asset_data 输入、dirty/load 集合、dependency-first order、所有子图节点 definition 校验。已实现 graph → load_plan builder（update `build_load_plan` 与 acquire `build_acquire_plan`，共享 finalize pipeline）、`detail::load_executor` 波前执行、claim admission 与 commit-time publication/generation；`recipe_source_update`/stage/完整候选子图、source/priority/hash、节点删除仍未实现；`recipe_json` adapter 与 typed decoder 已实现。
+- `load_coordinator` 已接入 manager，实现队列/update+acquire plan 派生/claims admission/波前执行/取消/进度/成功提交（update merge graph，acquire 只发布）；plan/claims 派生与 producer 执行由 `detail::load_executor` 承担；`producer_base` 已公开、`producer_registry` 已实现（id→unique_ptr）；reload 请求仍返回 `operation_not_supported`；load plan 整体仍是单 failure domain，多 `load_closure`/独立失败域与共享 produced intermediate 节点的语义尚未实现（见 §8.3）。
+- `manager` 有 acquire/get/compute_updates/asset_contains/asset_generation/asset_use_count 与 `spawn_upsert_recipe`；recipe upsert 已走 coordinator 的波前执行与发布；acquire 已接入按需加载（typed handle、未知 recipe/取消/失败经 expected value 报告）；没有 cache、dataflow 锁。
 - `asset_set` 有 map/pin/update，但只服务已发布 asset_data；没有 intermediate 概念。
 - `asset_data` 有 kind/create_by/legacy int 元数据/impl，但没有 generation、也没有 `any_value` 层；generation 只作为 manager 的表级 epoch。
 - resource 的 detail producer 现在直接引用 stdexec::task；仍不引用 scope_handle，也不依赖 Boost。
@@ -910,7 +917,7 @@ dataflow value locks
 
 需要新增或重构的主要组件：
 
-1. recipe_desc/source_update/serialization/stage/recipe_subgraph/candidate graph；recipe payload/source/role/hash。
+1. desc::recipe/source_update/serialization/stage/recipe_subgraph/candidate graph；recipe payload/source/role/hash。
 2. `any_value` 与 `instance` 包装关系。
 3. global intermediate cache（sharded LRU/byte/TTL/pin/in-flight）。
 4. dataflow lock manager（read/write set、hash conflicts、wait queue）。
@@ -926,7 +933,7 @@ dataflow value locks
 
 1. **身份层**：定义 recipe hash canonicalization、`any_value`、value identity（含 manual asset）、`instance` 包装接口；先用纯数据测试验证。
 2. **cache 核心**：entry、pin、shard、LRU、byte budget、TTL、in-flight、speculative；先用假 any_value 测试。
-3. **recipe 创建与 graph 演进**：recipe_desc/JSON adapter、stage、source/role/hash、candidate snapshot、node deletion、图 delta 校验。
+3. **recipe 创建与 graph 演进**：desc::recipe/JSON adapter、stage、source/role/hash、candidate snapshot、node deletion、图 delta 校验。
 4. **dataflow lock manager**：read/write set、冲突矩阵、原子/有序获取、等待/超时/cancel。
 5. **execution graph**：节点求值接口、输入 any_value 捕获、terminal any_value 产出；确定 stdexec 依赖策略。
 6. **事务 commit**：manager 大锁、预分配 wrapper、graph delta、batch instance publish、generation/revision。
@@ -938,7 +945,7 @@ dataflow value locks
 
 ## 14. 待定问题
 
-1. recipe hash 的精确序列化、hash 算法/长度、是否做 full fingerprint 校验。recipe_desc/stage 的待定项见 §3.8。
+1. recipe hash 的精确序列化、hash 算法/长度、是否做 full fingerprint 校验。desc::recipe/stage 的待定项见 §3.8。
 2. 外部可变源/loader 版本的契约，以及 manual asset 的 value identity。
 3. `any_value` 的公开程度与 API（公开 vs detail；loader/producer 如何返回）。
 4. cache 的 weight 来源（producer 提供/kind estimator/默认）。

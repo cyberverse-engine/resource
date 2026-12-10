@@ -2,7 +2,7 @@
  * @file load_request.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Lightweight recipe-loading intent queued before plan derivation
- * @version 0.1
+ * @version 0.2
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -27,13 +27,21 @@ enum class load_request_kind : std::uint8_t {
   update = 0,
   /** @brief Force a dependency-closure reload without changing definitions */
   reload,
+  /**
+   * @brief Ensure the requested targets have published data.
+   *
+   * Acquire requests never change definitions: targets that already have
+   * published data are skipped, and only the dependency closure of the
+   * remaining targets is loaded. Used by `manager::acquire()`.
+   */
+  acquire,
 };
 
 /**
  * @brief Lightweight, copyable intent for one loading operation.
  *
  * A request is what the load coordinator queues. It contains only user intent:
- * the new definitions for an update, or the forced roots for a reload. It does
+ * new definitions for an update, or the roots of an acquire/reload. It does
  * **not** contain a subgraph, a load plan, pinned asset data, or read/write
  * claims, because those are derived from the current manager state.
  *
@@ -43,11 +51,11 @@ enum class load_request_kind : std::uint8_t {
  * published values.
  *
  * Fields are public because this is an internal aggregate. For
- * `kind == update`, `definitions` is meaningful and `reload_targets` is empty;
- * for `kind == reload`, the inverse holds.
+ * `kind == update`, `definitions` is meaningful and `targets` is empty; for
+ * `kind == acquire` (and the future `reload`), the inverse holds.
  */
 // TODO(load-reload): the coordinator currently rejects reload requests; either
-// implement reload plan derivation or remove the unused kind/payload.
+// implement forced reload plan derivation or remove the unused kind/payload.
 struct load_request {
   /** @brief Which payload is meaningful. */
   load_request_kind kind = load_request_kind::update;
@@ -60,8 +68,13 @@ struct load_request {
    */
   std::vector<std::shared_ptr<const recipe_definition>> definitions;
 
-  /** @brief Forced reload roots for a reload request. */
-  std::vector<uri> reload_targets;
+  /**
+   * @brief Acquire/reload roots.
+   *
+   * Acquire requests load the closure of these targets only when they have no
+   * published data yet. Duplicates are ignored during plan derivation.
+   */
+  std::vector<uri> targets;
 
   /** @brief FIFO/order token assigned by the coordinator on submit. */
   std::uint64_t submission_sequence = 0;

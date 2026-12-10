@@ -2,7 +2,7 @@
  * @file recipe_definition.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Immutable, parsed content of one recipe
- * @version 0.2
+ * @version 0.5
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -14,8 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "cyberverse/resource/desc/recipe.hpp"
 #include "cyberverse/resource/kind.hpp"
-#include "cyberverse/resource/recipe_desc.hpp"
 #include "cyberverse/resource/uri.hpp"
 
 namespace cyberverse {
@@ -30,7 +30,7 @@ namespace detail {
  *
  * A definition is the graph's internal representation of a single recipe,
  * after URI parsing and dependency normalization. It is deliberately distinct
- * from the expression-level `recipe_desc`:
+ * from the expression-level `desc::recipe`:
  * - it stores `resource::uri` handles instead of URI text;
  * - it stores an explicit output `resource::kind`;
  * - its dependencies carry a producer input name and are sorted by exact URI
@@ -42,7 +42,9 @@ namespace detail {
  * by the import layer and the original producer descriptor (id/version/params).
  * The descriptor supplies the invocation contract; the pointer supplies the
  * implementation. The producer owner must outlive every definition and every
- * graph/load plan that holds it.
+ * graph/load plan that holds it. The descriptor's parameters are always in
+ * decoded form: a source `desc::recipe` must be bound through the producer
+ * before a definition is constructed.
  *
  * Definitions are immutable value types and are shared through
  * `std::shared_ptr<const recipe_definition>` by recipe nodes and load plans.
@@ -78,22 +80,24 @@ public:
    * @param role Visibility role of the recipe
    * @param dependencies Named recipe dependencies
    * @param producer Resolved, non-owning producer implementation; must be non-null
-   * @param producer_desc Producer descriptor with id/version/params
+   * @param producer_desc Producer descriptor with id/version/params; params must
+   *        already be decoded
    *
    * @pre @p target and every dependency URI are valid
    * @pre No dependency equals @p target
+   * @pre `producer_desc.params.state() != value_state::source`
    *
    * @throw std::invalid_argument When @p kind is invalid/mismatched, a name is
-   *        empty or duplicated, a dependency URI is duplicated, or @p producer
-   *        is null
+   *        empty or duplicated, a dependency URI is duplicated, @p producer is
+   *        null, or the producer parameters are still in source form
    * @throw std::bad_alloc When allocating the normalized dependency list fails
    */
   recipe_definition(resource::uri target,
                     resource::kind kind,
-                    recipe_role role,
+                    desc::recipe_role role,
                     std::vector<dependency_type> dependencies,
                     producer_base* producer,
-                    recipe_desc::producer_type producer_desc);
+                    desc::producer producer_desc);
 
   recipe_definition(const recipe_definition&) = default;
   recipe_definition(recipe_definition&&) noexcept = default;
@@ -120,7 +124,7 @@ public:
    *
    * @return Recipe role
    */
-  [[nodiscard]] recipe_role role() const noexcept { return role_; }
+  [[nodiscard]] desc::recipe_role role() const noexcept { return role_; }
 
   /**
    * @brief Named dependencies in exact URI-text order, without duplicates.
@@ -146,9 +150,12 @@ public:
   /**
    * @brief Producer descriptor carried from the parsed recipe description.
    *
-   * @return Producer identity and type-erased parameters
+   * The descriptor's parameters are always decoded; source text is
+   * rejected by the constructor.
+   *
+   * @return Producer identity and decoded parameters
    */
-  [[nodiscard]] const recipe_desc::producer_type& producer_desc() const noexcept { return producer_desc_; }
+  [[nodiscard]] const desc::producer& producer_desc() const noexcept { return producer_desc_; }
 
 private:
   /** @brief URI whose asset this recipe builds. */
@@ -158,7 +165,7 @@ private:
   resource::kind kind_;
 
   /** @brief Visibility role. */
-  recipe_role role_;
+  desc::recipe_role role_;
 
   /** @brief Named dependencies sorted by URI text. */
   std::vector<dependency_type> dependencies_;
@@ -167,7 +174,7 @@ private:
   producer_base* producer_;
 
   /** @brief Producer descriptor carried verbatim from the declaration. */
-  recipe_desc::producer_type producer_desc_;
+  desc::producer producer_desc_;
 };
 
 } // namespace detail

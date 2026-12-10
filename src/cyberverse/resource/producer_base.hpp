@@ -2,7 +2,7 @@
  * @file producer_base.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Public producer interface for stdexec-driven recipe evaluation
- * @version 0.1
+ * @version 0.4
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -11,17 +11,18 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <span>
 #include <string>
-#include <string_view>
+#include <system_error>
 #include <tuple>
 
 #include <stdexec/execution.hpp>
 
 #include "cyberverse/resource/asset_data.hpp"
+#include "cyberverse/resource/desc/recipe.hpp"
 #include "cyberverse/resource/kind.hpp"
-#include "cyberverse/resource/recipe_desc.hpp"
 
 namespace cyberverse {
 namespace resource {
@@ -42,7 +43,7 @@ namespace resource {
 class producer_base {
 public:
   /** @brief Type-erased producer parameters. */
-  using params_type = recipe_desc::producer_type::params_type;
+  using params_type = desc::producer_params;
 
   /** @brief One declared input: producer port name and dependency kind. */
   using input_declaration_type = std::tuple<std::string, resource::kind>;
@@ -96,23 +97,34 @@ public:
   execute(std::uint32_t version, const params_type& params, std::span<input_data_type> inputs) const = 0;
 
   /**
-   * @brief Decode JSON parameters into a type-erased value.
+   * @brief Decode source parameters into a type-erased decoded value.
    *
-   * The caller supplies canonical/self-contained JSON text. The producer owns
-   * the concrete parameter type and returns a shared immutable erased value.
-   * A null result means the producer has no parameters. Invalid JSON or an
-   * unsupported version must throw; the registry converts that to an error.
+   * Called by `detail::producer_registry::bind_params()` while converting a
+   * source `desc::recipe` into a `detail::recipe_definition`. Wire-format
+   * adapters never call this hook directly; they only store the source
+   * fragment and its format in the descriptor and leave producer resolution to
+   * the manager.
+   *
+   * The producer owns the concrete parameter type and returns a shared
+   * immutable erased value. A successful null result means the producer has no
+   * parameters. Expected failures (unsupported format, parse error, version or
+   * schema mismatch) must be returned as `std::unexpected(error_code)`; the
+   * code is forwarded unchanged to the loading handle. Throwing from this hook
+   * is an implementation defect: the registry converts it to
+   * `std::errc::invalid_argument`.
    *
    * @param version Producer implementation version
-   * @param json_text JSON parameter text; empty when there are no parameters
-   * @return Immutable erased parameters, or null for no parameters
+   * @param params Source parameters; `state() == value_state::source`
+   * @return Decoded immutable parameters, or the first decoding error
    *
-   * @note This interface deliberately has no Boost dependency. A future
-   *       recipe_json adapter converts boost::json::value to text and forwards
-   *       to this hook.
+   * @note The state is `source` whenever this hook is called; empty and decoded
+   *       values are passed through by the registry without invoking the
+   *       producer. Typed decoding is provided by `params_decoder<T>` in the
+   *       optional `desc/format_decoder.hpp` header; this interface deliberately
+   *       has no Boost or wire-format dependency.
    */
-  [[nodiscard]] virtual std::shared_ptr<const void> load_params(std::uint32_t version,
-                                                                std::string_view json_text) const = 0;
+  [[nodiscard]] virtual std::expected<std::shared_ptr<const void>, std::error_code>
+  load_params(std::uint32_t version, const params_type& params) const = 0;
 };
 
 } // namespace resource

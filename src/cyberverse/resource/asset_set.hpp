@@ -2,7 +2,7 @@
  * @file asset_set.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Demand set that tracks acquired asset data and publishes snapshots
- * @version 0.4
+ * @version 0.5
  * @date 2026-12-08
  *
  * @copyright Copyright (c) 2026
@@ -11,8 +11,10 @@
 #pragma once
 
 #include <cstddef>
+#include <expected>
 #include <memory>
 #include <span>
+#include <system_error>
 #include <unordered_map>
 
 #include "cyberverse/resource/asset_data.hpp"
@@ -54,6 +56,9 @@ class manager;
  */
 class asset_set {
 public:
+  /** @brief Non-owning observer of the load started by `acquire()`. */
+  using load_handle_type = runtime::execution::handle<std::expected<void, std::error_code>>;
+
   /**
    * @brief Outcome of one `asset_set::update()`.
    *
@@ -193,12 +198,12 @@ public:
   ~asset_set() = default;
 
   /**
-   * @brief Demand @p target, start its load, and track it as unloaded.
+   * @brief Demand @p target, start its load when needed, and track it.
    *
    * Calls `manager::acquire`, merges the returned lease into the private demand
    * set, inserts @p target with a null value when it is not already tracked,
-   * and returns the manager's load observer. The load pass is a placeholder in
-   * this stage, so the handle is currently unattached.
+   * and returns the manager's load observer. The tracked value stays null until
+   * a later `update()` applies the published data.
    *
    * @param target URI to acquire
    * @return Non-owning observer of the load started by the manager
@@ -206,7 +211,7 @@ public:
    * @throw std::bad_alloc When the manager acquire or the lease/map insertion
    *        fails
    */
-  runtime::execution::handle<> acquire(uri target);
+  load_handle_type acquire(uri target);
 
   /**
    * @brief Demand every URI in @p targets and track them as unloaded.
@@ -221,7 +226,7 @@ public:
    * @throw std::bad_alloc When the manager acquire or the lease/map insertion
    *        fails
    */
-  runtime::execution::handle<> acquire(std::span<const uri> targets);
+  load_handle_type acquire(std::span<const uri> targets);
 
   /**
    * @brief Refresh the tracked map from the manager's current asset data.

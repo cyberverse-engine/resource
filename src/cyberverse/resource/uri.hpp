@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <expected>
 #include <functional>
-#include <iosfwd>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -194,7 +194,7 @@ template <detail::fixed_string Text>
  * @param value URI to write
  * @return @p stream
  */
-std::ostream& operator<<(std::ostream& stream, uri value);
+inline std::ostream& operator<<(std::ostream& stream, uri value) { return stream << value.text(); }
 
 } // namespace resource
 } // namespace cyberverse

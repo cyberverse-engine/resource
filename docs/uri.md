@@ -3,7 +3,7 @@
 > 状态：URI 身份层已实现。精确文本解析、进程级 intern、32 位 uno（64 位计数器分配）、编译期字面量、`kind` 目录、错误分类与流输出均可用；注册表已从单锁重构为 128 个独立分片，单线程读路径与并发读写 benchmark 已通过。
 >
 > 头文件：[uri.hpp](../src/cyberverse/resource/uri.hpp)、[uri_literal.hpp](../src/cyberverse/resource/uri_literal.hpp)、[uno.hpp](../src/cyberverse/resource/uno.hpp)、[kind.hpp](../src/cyberverse/resource/kind.hpp)、[error.hpp](../src/cyberverse/resource/error.hpp)、内部解析器 [detail/uri_syntax.hpp](../src/cyberverse/resource/detail/uri_syntax.hpp)  
-> 实现：[uri.cpp](../src/cyberverse/resource/uri.cpp)（注册表与 handle）、[error.cpp](../src/cyberverse/resource/error.cpp)（错误分类）、[io.cpp](../src/cyberverse/resource/io.cpp)（流输出）  
+> 实现：[uri.cpp](../src/cyberverse/resource/uri.cpp)（注册表与 handle）、[error.cpp](../src/cyberverse/resource/error.cpp)（错误分类）、`kind.hpp`/`uri.hpp` 内联流输出
 > 测试：[uri_test.cpp](../test/uri_test.cpp)  
 > Benchmark：[uri_benchmark.cpp](../benchmark/uri_benchmark.cpp)
 
@@ -33,14 +33,13 @@ URI 层只负责“身份”，不负责“数据”：
 
 | 文件 | 职责 |
 | --- | --- |
-| `uri.hpp` | `uri` handle、`make_uri` / `must_make_uri`、字面量注册模板、`uri_registry_size`、`std::hash<uri>` |
+| `uri.hpp` | `uri` handle、`make_uri` / `must_make_uri`、字面量注册模板、`uri_registry_size`、`std::hash<uri>`、内联 `operator<<` |
 | `uri_literal.hpp` | `detail::fixed_string`、`uri_literal<Text>`、`_uri` 字面量 |
 | `uno.hpp` | `uno = std::uint32_t` 与保留值 `no_uno` |
-| `kind.hpp` | 资源 kind 枚举、`all_kinds`、`kind_from_string`、`to_string` |
+| `kind.hpp` | 资源 kind 枚举、`all_kinds`、`kind_from_string`、`to_string`、内联 `operator<<` |
 | `error.hpp` / `error.cpp` | `errc` 枚举、`error_category()`、`make_error_code` |
 | `detail/uri_syntax.hpp` | 无分配的 constexpr 解析器，运行时和字面量共用 |
 | `uri.cpp` | 分片注册表、文本索引、uno 分配和 handle 访问器 |
-| `io.cpp` | `operator<<`（`uri` 输出精确文本，`kind` 输出规范名） |
 
 ### 2.2 公共 API
 

@@ -10,11 +10,14 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -23,6 +26,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,6 +36,7 @@
 #include "cyberverse/resource/detail/load_executor.hpp"
 #include "cyberverse/resource/detail/load_job.hpp"
 #include "cyberverse/resource/detail/load_plan.hpp"
+#include "cyberverse/resource/detail/load_plan_build.hpp"
 #include "cyberverse/resource/detail/producer_registry.hpp"
 #include "cyberverse/resource/detail/recipe_definition.hpp"
 #include "cyberverse/runtime/execution/error.hpp"
@@ -73,15 +78,18 @@ using cyberverse::resource::kind;
 using cyberverse::resource::make_asset_data;
 using cyberverse::resource::must_make_uri;
 using cyberverse::resource::producer_base;
-using cyberverse::resource::recipe_desc;
-using cyberverse::resource::recipe_role;
 using cyberverse::resource::uri;
+using cyberverse::resource::desc::producer;
+using cyberverse::resource::desc::recipe_role;
 using cyberverse::resource::detail::async_evaluate_plan;
+using cyberverse::resource::detail::build_acquire_plan;
 using cyberverse::resource::detail::build_execution_layout;
 using cyberverse::resource::detail::execution_layout;
 using cyberverse::resource::detail::load_execution_context;
 using cyberverse::resource::detail::load_plan;
+using cyberverse::resource::detail::load_plan_error_reason;
 using cyberverse::resource::detail::load_result;
+using cyberverse::resource::detail::published_data_lookup;
 using cyberverse::resource::detail::recipe_definition;
 using cyberverse::resource::detail::recipe_graph;
 using cyberverse::runtime::execution::pool_scheduler;
@@ -126,7 +134,10 @@ public:
     return true;
   }
 
-  [[nodiscard]] std::shared_ptr<const void> load_params(std::uint32_t, std::string_view) const override { return {}; }
+  [[nodiscard]] std::expected<std::shared_ptr<const void>, std::error_code>
+  load_params(std::uint32_t, const params_type&) const override {
+    return {};
+  }
 
   [[nodiscard]] task_type execute(std::uint32_t, const params_type&, std::span<input_data_type> inputs) const override {
     calls.fetch_add(1);
@@ -218,7 +229,7 @@ make_definition(uri target, std::vector<recipe_definition::dependency_type> depe
       recipe_role::intermediate,
       std::move(dependencies),
       producer,
-      recipe_desc::producer_type{ .id = "test.producer", .version = 1, .params = {} });
+      cyberverse::resource::desc::producer{ .id = "test.producer", .version = 1, .params = {} });
 }
 
 /**
@@ -248,6 +259,21 @@ make_plan(std::vector<std::shared_ptr<const recipe_definition>> definitions,
                                            std::move(load_nodes),
                                            std::move(materialized_inputs),
                                            std::move(load_order));
+}
+
+/** @brief Build a dependency-closed graph from complete definitions. */
+[[nodiscard]] std::unique_ptr<recipe_graph>
+make_graph(const std::vector<std::shared_ptr<const recipe_definition>>& definitions) {
+  auto graph = std::make_unique<recipe_graph>();
+  for (const auto& definition : definitions) {
+    (void)graph->add_node(definition->uri(), definition);
+  }
+  for (const auto& definition : definitions) {
+    for (const auto& dependency : definition->dependencies()) {
+      (void)graph->add_dependency(definition->uri(), dependency.name, dependency.uri);
+    }
+  }
+  return graph;
 }
 
 /** @brief Run a plan to completion on the calling thread. */
@@ -647,4 +673,180 @@ TEST_CASE("async_evaluate_plan rejects a producer output of the wrong kind", "[r
   const load_result result = run_plan(plan, sched_scope->scheduler().value());
   CHECK(result.error == std::make_error_code(std::errc::invalid_argument));
   CHECK(result.values.empty());
+}
+
+TEST_CASE("build_acquire_plan loads a missing target closure", "[resource][executor]") {
+  executor_producer producer;
+  const uri a = must_make_uri("@material/cyberverse-engine/acquire_a");
+  const uri b = must_make_uri("@material/cyberverse-engine/acquire_b");
+  const uri c = must_make_uri("@material/cyberverse-engine/acquire_c");
+  auto graph = make_graph({ make_definition(a, { { "input", b } }, &producer),
+                            make_definition(b, { { "input", c } }, &producer),
+                            make_definition(c, {}, &producer) });
+
+  const published_data_lookup published = [](uri) -> std::shared_ptr<asset_data> {
+    return {};
+  };
+  const std::array<uri, 1> targets{ a };
+  const auto plan_result = build_acquire_plan(*graph, std::span<const uri>{ targets }, published);
+  REQUIRE(plan_result.has_value());
+  const std::shared_ptr<const load_plan>& plan = *plan_result;
+  REQUIRE(plan->dirty_nodes() == load_plan::uri_set{ a });
+  REQUIRE((plan->load_nodes() == load_plan::uri_set{ a, b, c }));
+  REQUIRE(plan->materialized_inputs().empty());
+  REQUIRE(plan->load_order().size() == 3);
+
+  const auto position_of = [&](uri target) {
+    return static_cast<std::size_t>(std::distance(
+        plan->load_order().begin(), std::find(plan->load_order().begin(), plan->load_order().end(), target)));
+  };
+  REQUIRE(position_of(c) < position_of(b));
+  REQUIRE(position_of(b) < position_of(a));
+
+  scheduler sched;
+  REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
+  REQUIRE_FALSE(result.error);
+  REQUIRE(result.values.size() == 3);
+  REQUIRE(result.values.at(a) != nullptr);
+  REQUIRE(result.values.at(b) != nullptr);
+  REQUIRE(result.values.at(c) != nullptr);
+  REQUIRE(producer.calls.load() == 3);
+}
+
+TEST_CASE("build_acquire_plan materializes a published dependency", "[resource][executor]") {
+  executor_producer producer;
+  const uri target = must_make_uri("@material/cyberverse-engine/acquire_materialized_target");
+  const uri input = must_make_uri("@material/cyberverse-engine/acquire_materialized_input");
+  auto graph =
+      make_graph({ make_definition(target, { { "input", input } }, &producer), make_definition(input, {}, &producer) });
+
+  const auto input_value =
+      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 7 });
+  const published_data_lookup published = [input, input_value](uri queried) -> std::shared_ptr<asset_data> {
+    return queried == input ? input_value : std::shared_ptr<asset_data>{};
+  };
+
+  const std::array<uri, 1> targets{ target };
+  const auto plan_result = build_acquire_plan(*graph, std::span<const uri>{ targets }, published);
+  REQUIRE(plan_result.has_value());
+  const std::shared_ptr<const load_plan>& plan = *plan_result;
+  REQUIRE(plan->dirty_nodes() == load_plan::uri_set{ target });
+  REQUIRE(plan->load_nodes() == load_plan::uri_set{ target });
+  REQUIRE(plan->materialized_inputs().size() == 1);
+  REQUIRE(plan->materialized_inputs().at(input) == input_value);
+  REQUIRE(plan->load_order().size() == 1);
+
+  scheduler sched;
+  REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
+  REQUIRE_FALSE(result.error);
+  REQUIRE(result.values.size() == 1);
+  REQUIRE(result.values.at(target) != nullptr);
+  REQUIRE(producer.calls.load() == 1);
+
+  std::lock_guard lock(producer.input_mutex);
+  REQUIRE(producer.last_input_names == std::vector<std::string>{ "input" });
+  REQUIRE(producer.last_input_values.size() == 1);
+  REQUIRE(producer.last_input_values[0] == input_value);
+}
+
+TEST_CASE("build_acquire_plan reloads a dependency subtree with missing data", "[resource][executor]") {
+  executor_producer producer;
+  const uri a = must_make_uri("@material/cyberverse-engine/acquire_stale_a");
+  const uri b = must_make_uri("@material/cyberverse-engine/acquire_stale_b");
+  const uri c = must_make_uri("@material/cyberverse-engine/acquire_stale_c");
+  auto graph = make_graph({ make_definition(a, { { "input", b } }, &producer),
+                            make_definition(b, { { "input", c } }, &producer),
+                            make_definition(c, {}, &producer) });
+
+  // b is published, but its dependency c is not, so b's value may be stale and
+  // b must be reloaded together with c instead of being pinned as an input.
+  const auto b_value =
+      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 3 });
+  const published_data_lookup published = [b, b_value](uri queried) -> std::shared_ptr<asset_data> {
+    return queried == b ? b_value : std::shared_ptr<asset_data>{};
+  };
+
+  const std::array<uri, 1> targets{ a };
+  const auto plan_result = build_acquire_plan(*graph, std::span<const uri>{ targets }, published);
+  REQUIRE(plan_result.has_value());
+  const std::shared_ptr<const load_plan>& plan = *plan_result;
+  REQUIRE(plan->dirty_nodes() == load_plan::uri_set{ a });
+  REQUIRE((plan->load_nodes() == load_plan::uri_set{ a, b, c }));
+  REQUIRE(plan->materialized_inputs().empty());
+  REQUIRE(plan->load_order().size() == 3);
+}
+
+TEST_CASE("build_acquire_plan skips published targets and keeps dependents out", "[resource][executor]") {
+  executor_producer producer;
+  const uri target = must_make_uri("@material/cyberverse-engine/acquire_skip_target");
+  const uri dependent = must_make_uri("@material/cyberverse-engine/acquire_skip_dependent");
+  auto graph = make_graph(
+      { make_definition(target, {}, &producer), make_definition(dependent, { { "input", target } }, &producer) });
+
+  const auto target_value =
+      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 5 });
+  const published_data_lookup published = [target, target_value](uri queried) -> std::shared_ptr<asset_data> {
+    return queried == target ? target_value : std::shared_ptr<asset_data>{};
+  };
+  const std::array<uri, 1> targets{ target };
+
+  {
+    const auto already_loaded = build_acquire_plan(*graph, std::span<const uri>{ targets }, published);
+    REQUIRE(already_loaded.has_value());
+    const std::shared_ptr<const load_plan>& plan = *already_loaded;
+    REQUIRE(plan->dirty_nodes().empty());
+    REQUIRE(plan->load_nodes().empty());
+    REQUIRE(plan->load_order().empty());
+    REQUIRE(plan->sub_graph().size() == 0);
+  }
+
+  {
+    const published_data_lookup empty = [](uri) -> std::shared_ptr<asset_data> {
+      return {};
+    };
+    const auto missing = build_acquire_plan(*graph, std::span<const uri>{ targets }, empty);
+    REQUIRE(missing.has_value());
+    const std::shared_ptr<const load_plan>& plan = *missing;
+    REQUIRE(plan->dirty_nodes() == load_plan::uri_set{ target });
+    REQUIRE(plan->load_nodes() == load_plan::uri_set{ target });
+    REQUIRE_FALSE(plan->load_nodes().contains(dependent));
+  }
+}
+
+TEST_CASE("build_acquire_plan rejects an unknown target", "[resource][executor]") {
+  const auto graph = std::make_unique<recipe_graph>();
+  const uri missing = must_make_uri("@material/cyberverse-engine/acquire_missing");
+  const published_data_lookup empty = [](uri) -> std::shared_ptr<asset_data> {
+    return {};
+  };
+  const std::array<uri, 1> targets{ missing };
+
+  const auto plan_result = build_acquire_plan(*graph, std::span<const uri>{ targets }, empty);
+  REQUIRE_FALSE(plan_result.has_value());
+  REQUIRE(plan_result.error().reason == load_plan_error_reason::unknown_target);
+  REQUIRE(plan_result.error().code == std::make_error_code(std::errc::no_such_file_or_directory));
+  REQUIRE(plan_result.error().target == missing);
+}
+
+TEST_CASE("build_acquire_plan deduplicates targets", "[resource][executor]") {
+  executor_producer producer;
+  const uri target = must_make_uri("@material/cyberverse-engine/acquire_duplicate");
+  auto graph = make_graph({ make_definition(target, {}, &producer) });
+  const published_data_lookup empty = [](uri) -> std::shared_ptr<asset_data> {
+    return {};
+  };
+  const std::array<uri, 3> targets{ target, target, target };
+
+  const auto plan_result = build_acquire_plan(*graph, std::span<const uri>{ targets }, empty);
+  REQUIRE(plan_result.has_value());
+  const std::shared_ptr<const load_plan>& plan = *plan_result;
+  REQUIRE(plan->dirty_nodes() == load_plan::uri_set{ target });
+  REQUIRE(plan->load_nodes() == load_plan::uri_set{ target });
+  REQUIRE(plan->load_order().size() == 1);
 }

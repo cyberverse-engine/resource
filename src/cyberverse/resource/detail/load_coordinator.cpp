@@ -2,7 +2,7 @@
  * @file load_coordinator.cpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Queueing, graph validation, and commit for recipe loading
- * @version 0.1
+ * @version 0.2
  * @date 2026-12-09
  *
  * @copyright Copyright (c) 2026
@@ -160,26 +160,37 @@ void load_coordinator::pump() {
           pending_load next = std::move(pending_.front());
           pending_.pop_front();
 
-          if (next.request.kind != load_request_kind::update) {
-            complete(next.completion, std::unexpected(std::make_error_code(std::errc::operation_not_supported)));
-            progress = true;
-            continue;
-          }
-
           std::expected<std::shared_ptr<const load_plan>, load_plan_error> plan_result;
           {
             std::shared_lock state_lock(state_.mutex);
-            plan_result = build_load_plan(state_.graph, next.request, [this](uri target) {
+            const published_data_lookup published_data = [this](uri target) {
               return state_.slots.data_of(state_.slots.find(target));
-            });
+            };
+            switch (next.request.kind) {
+            case load_request_kind::update:
+              plan_result = build_load_plan(state_.graph, next.request, published_data);
+              break;
+            case load_request_kind::acquire:
+              plan_result = build_acquire_plan(state_.graph, next.request.targets, published_data);
+              break;
+            case load_request_kind::reload:
+              plan_result = std::unexpected(load_plan_error{
+                  .code = std::make_error_code(std::errc::operation_not_supported),
+                  .reason = load_plan_error_reason::unsupported_request,
+              });
+              break;
+            }
           }
 
           if (!plan_result) {
             const load_plan_error& error = plan_result.error();
-            if (error.reason == load_plan_error_reason::missing_dependency &&
-                provider_targets.contains(error.dependency)) {
+            const bool provided_by_pending =
+                (error.reason == load_plan_error_reason::missing_dependency &&
+                 provider_targets.contains(error.dependency)) ||
+                (error.reason == load_plan_error_reason::unknown_target && provider_targets.contains(error.target));
+            if (provided_by_pending) {
               // A provider is still pending/active; the live graph cannot
-              // satisfy this dependency until that request commits.
+              // satisfy this dependency/target until that request commits.
               deferred.push_back(std::move(next));
               continue;
             }
@@ -429,8 +440,10 @@ std::error_code load_coordinator::commit_plan(const load_job& job) {
   // staged merge/publication applied atomically (or rolled back on failure)
   // before generation advancement.
   // Graph merge is the structural commit. Validation above happens first so a
-  // bad publication set cannot leave the graph changed.
-  if (!state_.graph.merge_sub_graph(plan->sub_graph())) {
+  // bad publication set cannot leave the graph changed. Only an update changes
+  // definitions/topology; an acquire plan was derived from the committed graph
+  // and publishes values without merging that graph back into itself.
+  if (job.request.kind == load_request_kind::update && !state_.graph.merge_sub_graph(plan->sub_graph())) {
     return std::make_error_code(std::errc::invalid_argument);
   }
 
