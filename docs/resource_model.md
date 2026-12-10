@@ -2,7 +2,7 @@
 
 > 状态：本阶段完成 detail 化与 manager state 收拢。公开面只保留 `asset_data`/`asset_lease`/`asset_set`/`asset_set::snapshot`/`recipe_desc`/`producer_base`/`manager`；recipe graph/node/definition/load plan、`asset_slot_set`、`load_coordinator` 等都在 `detail`；manager 私有嵌套 `manager::state`（graph + slots + 一把 mutex）并持有 `detail::producer_registry`，asset 查询/acquire 通过 `detail::asset_slot_set` 转发；manager 的 `contains`/`generation`/`use_count` 改名为 `asset_contains`/`asset_generation`/`asset_use_count`。manager 持有 producer_registry 与 load_coordinator，已实现 `spawn_upsert_recipe`、coordinator 队列/图校验/claims admission/波前 producer 执行/成功提交（含发布与 generation 推进）/取消/进度；执行由 `detail::load_executor` 按 `load_plan` 依赖深度分波并发，失败为整 plan 单失败域且不 commit；manager 仍未把 load 接到 `acquire`，acquire 返回的 handle 未 attach。
 >
-> 头文件：[version.hpp](../src/cyberverse/resource/version.hpp)、[kind.hpp](../src/cyberverse/resource/kind.hpp)、[asset_data.hpp](../src/cyberverse/resource/asset_data.hpp)、[asset_lease.hpp](../src/cyberverse/resource/asset_lease.hpp)、[asset_set.hpp](../src/cyberverse/resource/asset_set.hpp)、[recipe_desc.hpp](../src/cyberverse/resource/recipe_desc.hpp)、[producer_base.hpp](../src/cyberverse/resource/producer_base.hpp)、[manager.hpp](../src/cyberverse/resource/manager.hpp)；内部类型：[detail/asset_slot.hpp](../src/cyberverse/resource/detail/asset_slot.hpp)、[detail/asset_slot_set.hpp](../src/cyberverse/resource/detail/asset_slot_set.hpp)、[detail/recipe_node.hpp](../src/cyberverse/resource/detail/recipe_node.hpp)、[detail/recipe_definition.hpp](../src/cyberverse/resource/detail/recipe_definition.hpp)、[detail/recipe_graph.hpp](../src/cyberverse/resource/detail/recipe_graph.hpp)、[detail/recipe_sub_graph.hpp](../src/cyberverse/resource/detail/recipe_sub_graph.hpp)、[detail/load_plan.hpp](../src/cyberverse/resource/detail/load_plan.hpp)、[detail/load_request.hpp](../src/cyberverse/resource/detail/load_request.hpp)、[detail/load_claims.hpp](../src/cyberverse/resource/detail/load_claims.hpp)、[detail/load_job.hpp](../src/cyberverse/resource/detail/load_job.hpp)、[detail/load_coordinator.hpp](../src/cyberverse/resource/detail/load_coordinator.hpp)、[detail/producer_registry.hpp](../src/cyberverse/resource/detail/producer_registry.hpp)
+> 头文件：[version.hpp](../src/cyberverse/resource/version.hpp)、[kind.hpp](../src/cyberverse/resource/kind.hpp)、[asset_data.hpp](../src/cyberverse/resource/asset_data.hpp)、[asset_lease.hpp](../src/cyberverse/resource/asset_lease.hpp)、[asset_set.hpp](../src/cyberverse/resource/asset_set.hpp)、[recipe_desc.hpp](../src/cyberverse/resource/recipe_desc.hpp)、[producer_base.hpp](../src/cyberverse/resource/producer_base.hpp)、[manager.hpp](../src/cyberverse/resource/manager.hpp)；内部类型：[detail/asset_slot.hpp](../src/cyberverse/resource/detail/asset_slot.hpp)、[detail/asset_slot_set.hpp](../src/cyberverse/resource/detail/asset_slot_set.hpp)、[detail/recipe_node.hpp](../src/cyberverse/resource/detail/recipe_node.hpp)、[detail/recipe_definition.hpp](../src/cyberverse/resource/detail/recipe_definition.hpp)、[detail/recipe_graph.hpp](../src/cyberverse/resource/detail/recipe_graph.hpp)、[detail/load_plan.hpp](../src/cyberverse/resource/detail/load_plan.hpp)、[detail/load_request.hpp](../src/cyberverse/resource/detail/load_request.hpp)、[detail/load_claims.hpp](../src/cyberverse/resource/detail/load_claims.hpp)、[detail/load_job.hpp](../src/cyberverse/resource/detail/load_job.hpp)、[detail/load_coordinator.hpp](../src/cyberverse/resource/detail/load_coordinator.hpp)、[detail/producer_registry.hpp](../src/cyberverse/resource/detail/producer_registry.hpp)
 > 测试：[resource_model_test.cpp](../test/resource_model_test.cpp)、[rtti_free_compile.cpp](../test/rtti_free_compile.cpp)
 
 > URI 身份层（`uri` / `uri_literal` / `uno` / `kind` / `errc`）的架构、benchmark 与 TODO 见 [uri.md](uri.md)。
@@ -16,7 +16,7 @@
 - manager 的资产观察接口改名为 `asset_contains`、`asset_generation`、`asset_use_count`；`asset_count` 不变。
 - `manager::spawn_upsert_recipe` 预构建 `recipe_definition` 并提交 `load_request`；`load_coordinator` 实现 `spawn_load` 队列、`pump` 图校验/claims admission、波前 producer 执行、`on_job_finished` 成功后 graph commit/发布/generation 推进，以及取消与进度。
 - 保留现有 manager/asset/recipe graph/load_plan 的纯内存行为；用编译期断言 + 结构测试验证。
-- 后续阶段仍未实现：reaping、recipe source/priority/hash/import/stage、recipe 求值、节点级联删除/子图提取/merge。
+- 后续阶段仍未实现：reaping、recipe source/priority/hash/import/stage、recipe 求值、节点级联删除（`erase_node`）。
 
 ## 2. 类型关系
 
@@ -46,10 +46,11 @@ recipe_desc（公开描述；uri_text/kind/role/named dependencies/producer）
  ├── dependency_type{name, uri}
  └── producer_type{id, version, params_type}
 detail::recipe_definition（不可变内部内容；uri/kind/role/命名规范化 deps/producer* + producer_desc）
-detail::recipe_graph / recipe_sub_graph（内部 node/edge API，无 revision）
+detail::recipe_graph（内部 node/edge API，无 revision；committed graph 与候选快照共用）
  ├── add_node(uri) / add_node(uri, definition) / contains / find / size / edge_count
  ├── add_dependency(dependent, name, dependency) / remove_dependency(name|uri) / for_each_node
- └── erase_node / build_sub_graph / merge_sub_graph：仅声明
+ ├── build_sub_graph / merge_sub_graph：已实现
+ └── erase_node：仅声明
 
 detail::load_plan（不可变、move-only；一次 update/reload）
  ├── sub_graph()：完整依赖闭合快照；每个节点都必须有 definition
@@ -62,12 +63,14 @@ detail::load_request（队列 intent；无 claims/图/plan）
  ├── reload_targets（reload）
  └── submission_sequence
 
-detail::load_claims（冲突算法已实现；尚未被 admission 使用）
+detail::load_claims（冲突算法已实现；pump admission 使用）
  ├── reads / writes
  └── conflicts_with：已实现
 
-detail::load_job（active；move-only）
- ├── request / plan / claims / result / handle / state
+detail::load_job（coordinator 的 active 记录；按 sequence 索引）
+ ├── request / plan（shared_ptr<const load_plan>）/ claims / result
+ ├── completion（与调用方 handle 共享的 completion state）
+ ├── state：running → committing → completed / failed / cancelled
  └── load_result{ values, error }
 
 producer_base（public；URI-agnostic producer；API skeleton）
@@ -81,9 +84,8 @@ detail::producer_registry（已实现；id→unique_ptr<producer_base>）
 
 detail::load_coordinator（队列/校验/claims admission/波前执行/commit/取消已实现）
  ├── manager::state& state
- ├── const producer_registry& registry
  ├── pending_ : deque<load_request>（只有 request）
- ├── active_ : map<sequence, shared_ptr<load_job>>
+ ├── active_ : map<sequence, load_job>
  ├── spawn_load / pump / on_job_finished
  └── 无 epoch；pump 时派生 plan/claims，成功 commit 时直接 apply sub graph
 ```
@@ -126,22 +128,22 @@ detail::load_coordinator（队列/校验/claims admission/波前执行/commit/�
 - `asset_lease` 公开接口：`is_attached()`、`size()`、`contains(uri)`、`erase(uri)`、`erase(std::span<const uri>)`、`merge(const asset_lease&)`、`merge(asset_lease&&)`。slot 指针完全私有。
 - 拷贝/移动语义、copy/move merge、异常保证与之前一致：copy merge 源不变，move merge 消费源；erase/析构只做原子减，不清 `data_`、不从 manager erase。
 
-### 3.4 `detail/recipe_node.hpp`、`detail/recipe_graph.hpp` 与 `detail/recipe_graph_base.hpp`
+### 3.4 `detail/recipe_node.hpp` 与 `detail/recipe_graph.hpp`
 
 recipe graph 类型全部在 `detail`，公开头不再包含它们：
 
-- `detail::recipe_node`：base 私有创建，持有 `uri`、可空的不可变 `shared_ptr<const detail::recipe_definition>` 与两组只读邻接视图：
+- `detail::recipe_node`：graph 私有创建，持有 `uri`、可空的不可变 `shared_ptr<const detail::recipe_definition>` 与两组只读邻接视图：
   - `definition()`：本节点 recipe 的内容；`add_node(uri)` 创建的拓扑节点为 null；
   - `dependencies()`：`name -> recipe_node*` 的只读 map；`dependency(name)` 查询单个输入；`dependents()` 是反向节点集合；
   - 节点不可复制/移动，地址由 `unique_ptr` 保持稳定；本阶段没有节点删除实现。
 - 边：有向、带 producer 输入 name、仅连接 `recipe_node`；方向 `dependent -[name]-> dependency`。name 非空且同一 dependent 内唯一；同一 dependent 到同一 dependency 节点只允许一条边。
-- `detail::recipe_graph_base` 已实现：
+- `detail::recipe_graph` 已实现：
   - `add_node(uri)`、`add_node(uri, definition)`、`contains`、`find`、`size`、`edge_count`；
   - `add_dependency(dependent, name, dependency)`、`remove_dependency(dependent, name)` 和按 URI 删除的重载：缺失节点、空/重复 name、重复边、自依赖、环拒绝；成功时同步正反邻接并维护 `edge_count`；无 revision/hash；
   - `for_each_node(visitor)`：只读遍历所有节点，供 load_plan 全量校验使用。
-- 仅声明、未实现：`erase_node(uri)`/`erase_node(span)` 级联删除、`build_sub_graph(span)` 依赖闭包提取、`merge_sub_graph(const recipe_sub_graph&)` 同名覆盖/成环整体拒绝。
-- `detail::recipe_graph` 与 `detail::recipe_sub_graph` 内部等价，都继承 `recipe_graph_base`；本阶段没有候选子图特有行为。
-- 本阶段没有 revision/hash、节点删除实现、拓扑序 API；graph/sub_graph 不做内部同步。
+- `build_sub_graph(span)` 返回 `std::unique_ptr<recipe_graph>` 依赖闭包；`merge_sub_graph(const recipe_graph&)` 同名覆盖/成环整体拒绝已实现，自合并是 no-op。
+- 仅声明、未实现：`erase_node(uri)`/`erase_node(span)` 级联删除。
+- 本阶段没有 revision/hash、节点删除实现、拓扑序 API；graph 不做内部同步。
 
 ### 3.5 `manager.hpp`（私有嵌套 `state`）
 
@@ -158,7 +160,7 @@ state state_;
 ```
 
 - `state::mutex` 同时保护 recipe graph 与 asset slot set；`asset_slot_set::generation()` 是 atomic，可无锁读取。
-- manager.hpp 因按值持有私有 `producers_`/`state` 而包含 `detail/producer_registry.hpp`、`detail/asset_slot_set.hpp` 与 `detail/recipe_graph.hpp`；这是公开头包含 detail 的显式例外，消费者不得命名 detail 类型。`detail::load_coordinator` 是 friend，接收 `manager::state&` 与 `const producer_registry&`。
+- manager.hpp 因按值持有私有 `producers_`/`state` 而包含 `detail/producer_registry.hpp`、`detail/asset_slot_set.hpp` 与 `detail/recipe_graph.hpp`；这是公开头包含 detail 的显式例外，消费者不得命名 detail 类型。`detail::load_coordinator` 是 friend，只接收 `manager::state&`；producer 解析在 manager 的 `make_recipe_definition()` 中完成。
 - 单 `get(uri)`、range `get`、`compute_updates`、`asset_contains`、`asset_count`、`asset_use_count` 取 state shared lock；`acquire` 命中 shared，miss 升级 unique；`asset_generation` 直接 atomic load。
 - `acquire` 使用 `state_.slots.find` / `find_or_create`；lease 仍由 manager 构造。
 - `updates_diff`、range get、acquire 的语义与之前一致；只是内部改为 manager::state/slot set。
@@ -172,11 +174,11 @@ state state_;
 - acquire 调用 manager、merge lease、以 null try_emplace；update 直接传 map 给 `compute_updates` 并原地应用；get 读 map；pin 每次复制 map 创建新 snapshot。
 - `snapshot` 不可变、可复制、并发只读安全；`update_result` 字段不变。
 
-### 3.7 `recipe_desc.hpp` 与 `detail/recipe_sub_graph.hpp`
+### 3.7 `recipe_desc.hpp`
 
 `recipe_desc` 是唯一公开的 recipe 描述类型：`uri_text`、显式 `kind`、`recipe_role`、`vector<dependency_type{name, uri}>`、`producer_type{id, version, params_type}`。`dependency_type`、`producer_type`、`params_type` 均嵌套在 `recipe_desc` 内以避免命名空间污染；`params_type` 用 `shared_ptr<const void>` 做无 RTTI 类型擦除，实际类型由 producer 按 version 校验。它不是通用 JSON wire DTO，JSON adapter 必须通过 producer registry 的 params loader 解码/编码。
 
-`detail::recipe_sub_graph` 是内部候选子图类型，与 `detail::recipe_graph` 等价；external 依赖/`validate()`/`external_dependency_count()` 已删除。节点删除/`build_sub_graph`/`merge_sub_graph` 只有声明。
+`detail::recipe_graph` 同时表示 committed graph 与候选快照（`unique_ptr<const recipe_graph>`）；external 依赖/`validate()`/`external_dependency_count()` 已删除。`build_sub_graph` 返回 owned graph，`merge_sub_graph` 已实现；节点删除（`erase_node`）仍只有声明。
 
 ### 3.8 `detail/recipe_definition.hpp`、`detail/load_plan.hpp` 与 load coordinator
 
@@ -188,7 +190,7 @@ state state_;
 
 `detail::load_plan`：
 
-- 持有 `unique_ptr<const detail::recipe_sub_graph>` 完整依赖闭合快照 + pinned `materialized_inputs` + dirty/load 集合 + dependency-first order。
+- 持有 `unique_ptr<const detail::recipe_graph>` 完整依赖闭合快照 + pinned `materialized_inputs` + dirty/load 集合 + dependency-first order。
 - **每个子图节点都必须有非空 definition**（commit 直接 apply 整个 sub graph）；构造校验 definition URI、output kind、producer id、命名依赖与节点邻接、input 覆盖、order。
 - 非法 plan 抛 `std::invalid_argument`；整 plan 单 failure domain；builder、波前 loader（`detail/load_executor`）与 success-gated commit 已实现。
 
@@ -196,9 +198,9 @@ load API（coordinator 已接入 manager；claims admission、波前执行、取
 
 - `load_request`：`kind`（update/reload）、update `definitions`、`reload_targets`、`submission_sequence`；不含 claims/图/plan，队列只存它。
 - `load_claims`：`reads` + `writes`；`conflicts_with` 已实现；`pump()` 为每个候选 plan 派生 claims，与任一 active job 冲突的 request 保持 pending，多个不冲突 job 可同时运行。
-- `load_job`/`load_result`：active job 持有 move-only plan、claims、result、runtime handle、状态；queue 不存 job。
-- `load_coordinator`：绑定私有 `manager::state&` 与 `const producer_registry&`；通过 `execution::default_scheduler()` 提交任务，不保存/注入 scheduler。`spawn_load()` 入队后自动 `pump()`；`pump()` 派生最终邻接视图（重复 target/缺失依赖/环）、派生 claims，并 admission 所有不冲突 request；依赖 provider 仍 pending/active 的 request 继续 deferred。每个 active job 在 coordinator 持有的 `stdexec::counting_scope` 中 spawn（持 coordinator mutex 完成 admission 与 spawn，避免与 scope close 交错），job body 在 `default_scheduler()` 的 pool 上异步执行 `detail::async_evaluate_plan`；完成后 `on_job_finished()` 在 state unique lock 下提交 graph/发布/推进 generation，失败不改 state。`on_job_finished()` 为 `noexcept`，commit 期间的分配失败与 stopped job 通过 handle 报错。取消使用观察者 state 的 stop token，转发到执行波次：`handle::cancel()` 协作取消在飞 producer 并阻止后续波启动。析构时对每个 active job 请求 stop、close scope 并 join 全部在飞 job（阻塞），因此 manager 必须先于 `default_scheduler().close()` 销毁。coordinator mutex 外层、state mutex 内层；job spawn 持 coordinator mutex，completion 回调只在锁释放后重入。
-- `load_executor`：波前执行器。`build_execution_layout(plan)` 为每个 load node 计算 `1 + max(依赖深度)` 的 depth 并按 depth 分波；load 集之外的依赖必须是 materialized input。`async_evaluate_plan` 逐波用 `execution::async_when_all(std::vector<task<void>>)` 并发执行同一波节点，波屏障保证下一波能读到完整结果槽位；结果存放在按 `load_order()` 下标的数组而非并发修改的 map。整条 task 是单一原子失败域：首个 producer 失败会停止当前波、等待兄弟 join、不启动后续波；波前取消返回 `operation_canceled`；scheduler 不可用返回 `not_initialized`；不 commit、不 publish、不推进 generation。进度按波通过可选回调上报。
+- `load_job`/`load_result`：coordinator 的 active 记录，按 submission sequence 索引，持有 request、共享的不可变 plan 快照（`shared_ptr<const load_plan>`）、claims、终态 `load_result`、与调用方 handle 共享的 completion state，以及 `load_job_state`。`on_job_finished()` 先把执行结果写入 `job.result`，再推进 `running → committing → completed/failed/cancelled`，并以 job 为提交源；job 不保存 handle（typed handle 返回给调用方）。queue 不存 job。
+- `load_coordinator`：绑定私有 `manager::state&`（producer 解析已在 manager 的 `make_recipe_definition()` 完成，coordinator 不需要 registry）；通过 `execution::default_scheduler()` 的 `make_scope()` 惰性创建**一个** `execution::task_scope` 提交所有 job（scheduler 未初始化时 `make_scope()` 抛 `std::system_error(not_initialized)`，coordinator 捕获并转回错误码），不保存/注入 scheduler 本身（scope 持有 pool 句柄）。`spawn_load()` 入队后自动 `pump()`；`pump()` 派生最终邻接视图（重复 target/缺失依赖/环）、派生 claims，并 admission 所有不冲突 request；依赖 provider 仍 pending/active 的 request 继续 deferred。每个 active job 通过 `task_scope::submit()` 进入 coordinator 的 scope（持 coordinator mutex 完成 admission 与 spawn，避免与 scope close 交错），job body 在同一个 pool 上异步执行 `detail::async_evaluate_plan`（其参数改为 `execution::pool_scheduler`）；完成后 `on_job_finished()` 在 state unique lock 下提交 graph/发布/推进 generation，失败不改 state。`on_job_finished()` 为 `noexcept`，commit 期间的分配失败与 stopped job 通过 handle 报错。取消使用观察者 state 的 stop token，转发到执行波次：`handle::cancel()` 协作取消在飞 producer 并阻止后续波启动。析构时对每个 active job 请求 stop、close scope 并 join 全部在飞 job（阻塞）。`scheduler::close()` 现在会先取消/关闭/join 全部子 scope 再销毁 pool，因此 manager 可以在 scheduler 之后析构（但两者不得并发析构）。coordinator mutex 外层、state mutex 内层；job spawn 持 coordinator mutex，completion 回调只在锁释放后重入。
+- `load_executor`：波前执行器。`build_execution_layout(plan)` 为每个 load node 计算 `1 + max(依赖深度)` 的 depth 并按 depth 分波；load 集之外的依赖必须是 materialized input。`async_evaluate_plan` 逐波用 `execution::async_when_all(std::vector<task<void>>)` 并发执行同一波节点，波屏障保证下一波能读到完整结果槽位；结果存放在按 `load_order()` 下标的数组而非并发修改的 map。整条 task 是单一原子失败域：首个 producer 失败会停止当前波、等待兄弟 join、不启动后续波；波前取消返回 `operation_canceled`；不 commit、不 publish、不推进 generation。进度按波通过可选回调上报。
 - `producer_base`（public `producer_base.hpp`）：URI-agnostic producer 接口；嵌套 `input_declaration_type = tuple<string, kind>`、`input_data_type = tuple<string, shared_ptr<asset_data>>`、`task_type = stdexec::task<shared_ptr<asset_data>>`。`validate(version, params, declarations)` 在 admission 阶段检查版本/参数/输入声明；`execute(version, params, inputs)` 返回 task；`load_params(version, json_text)` 返回 `shared_ptr<const void>`。producer 不接收 URI，也不接收 scheduler。
 - `producer_registry`：已实现的不可变 `producer_map_type`（id→`unique_ptr<producer_base>`）查找表，提供 `producer_params_type` 别名和 `load_params()` 转发；`find()` 返回非 const `producer_base*`，供 import 层写入 definition；无注册 API。
 
@@ -228,7 +230,7 @@ auto frame = set.pin();                       // 每次复制 map 的新快照
 frame.get(uri);                               // 同一视图内强一致
 set.get(uri);                                 // 当前跟踪值
 
-// 后台 load / asset data 发布仍未实现；handle 当前未 attach。
+// 后台 load 仍未实现；asset data 发布只发生在 upsert commit，handle 当前未 attach。
 ```
 
 ## 5. 并发、锁与生命周期
@@ -256,7 +258,7 @@ set.get(uri);                                 // 当前跟踪值
 
 1. `asset_data::kind()` 非 `undefined`，且与 impl 的实际类型对应；`cast<K>` 依赖该一致性。
 2. `create_by == create_kind::recipe` ⇔ legacy `recipe_hash != 0`（不是内容 hash）。
-3. `recipe_graph` / `recipe_sub_graph` 的依赖关系是 DAG：`add_dependency` 不会产生环；每条边同时存在于 `dependent.dependencies()` 与 `dependency.dependents()`，`edge_count()` 等于所有 `dependencies().size()` 之和。
+3. `recipe_graph` 的依赖关系是 DAG：`add_dependency` 不会产生环；每条边同时存在于 `dependent.dependencies()` 与 `dependency.dependents()`，`edge_count()` 等于所有 `dependencies().size()` 之和。
 4. 每个 `asset_set::snapshot` 的键集合 == pin 时 `asset_set` 的 map 键集合；其 generation 是最近一次 update 记录的 generation。
 5. lease 存活 ⇒ 对应 slot 的 `use_count >= 1`；`use_count == 0` 是回收的必要条件。
 6. 单个 `asset_lease` 内每个 uri 至多一条需求引用；`manager::acquire(span)` 的 lease 大小等于输入中唯一 uri 数（≤ 输入条数）。
@@ -284,7 +286,7 @@ set.get(uri);                                 // 当前跟踪值
 - recipe graph/node/definition/load_plan 全部在 detail；public umbrella 不再包含它们。manager.hpp 包含 `detail/asset_slot_set.hpp` 与 `detail/recipe_graph.hpp` 是唯一公开头 detail 例外。
 - `recipe_desc` 保持 aggregate/纯值字段；`detail::recipe_definition` 的依赖规范化、`detail::recipe_node` 的 definition payload、`detail::load_plan` 的全节点 definition 校验均经测试覆盖；erase/build/merge 仅做 `decltype` 签名断言，不 odr-use。
 - manager 的 `asset_contains`/`asset_generation`/`asset_use_count`、asset_slot_set 与 `spawn_upsert_recipe` 均有编译期签名断言；coordinator 队列/校验路径已有运行时用例。
-- `/tmp` 下全部 ctest 通过（当前 73 个 ctest 用例，其中 34 个数据模型用例、18 个执行器用例，以及 RTTI-free 探针与 URI 层用例）。
+- `/tmp` 下全部 ctest 通过（当前 72 个 ctest 用例，其中 34 个数据模型用例、17 个执行器用例，以及 RTTI-free 探针与 URI 层用例）。
 
 ### 7.2 相对原始需求的 API 增补 / 变更
 
@@ -303,9 +305,9 @@ set.get(uri);                                 // 当前跟踪值
 | `manager::compute_updates` + `updates_diff` | 用 `shared_ptr<asset_data>` 指针身份做增量更新，零拷贝遍历调用方 map |
 | `asset_set` 直接持 map + 每次 pin 复制 asset_set::snapshot | update 原地更新；pin 提供独立一致视图；避免长期持有 asset_set::snapshot 的写时复制歧义 |
 | `asset_set::update_result` 字段重命名 | `updated` 表示是否有变更；`_count` 与 `acquired_count` 表达实际语义 |
-| `detail::recipe_graph_base` + detail graph 类型 | recipe graph/node/subgraph 全部内部化；保留节点/边 API，后续再分别扩展 |
+| `detail::recipe_graph` | recipe graph/node 全部内部化；单一 graph 类型同时承担 committed graph 与候选快照；保留节点/边 API |
 | URI 级 `add_dependency`/`remove_dependency` + `size`/`edge_count` | 调用方不需要持有 node 指针；环检测与对称邻接维护保留，去掉 revision bump |
-| 声明 `erase_node`/`build_sub_graph`/`merge_sub_graph` | 先固定级联删除、依赖闭包提取、同名覆盖/成环拒绝的 API；实现留到下一阶段 |
+| `build_sub_graph`/`merge_sub_graph` 已实现；`erase_node` 仍只有声明 | 依赖闭包提取、同名覆盖/成环拒绝已实现；级联删除留到下一阶段 |
 | detail `recipe_definition` + node definition payload | `recipe_desc` 是唯一公开 recipe 描述类型；graph 节点需要不可变、已解析、kind/命名依赖规范化的内容，才能被 load plan 快照和执行 |
 | detail `load_plan` | 固定一次 update/reload 的自包含快照；所有节点带 definition，使 commit 可直接 apply 整个 sub graph |
 | manager 方法 `asset_contains`/`asset_generation`/`asset_use_count` | 与 asset_count 的 asset_ 前缀一致；旧名已移除 |
@@ -323,29 +325,29 @@ set.get(uri);                                 // 当前跟踪值
 - **F9 指针身份 diff 的全局 epoch**：asset_set 仍记录 manager 表级 generation；diff 本身只看 URI 对应值，未来可再加 per-asset 版本/变更集优化。
 - **F10 发布路径已可测**：upsert commit 会发布 asset_data 并推进 generation；测试覆盖了发布值、generation 与失败不提交，卸载路径仍未实现。
 - **F11 recipe 求值链路已接通**：coordinator 校验并提交 recipe graph 更新；`detail::load_plan_build` 从图与 request 构建 plan，`detail::load_executor` 按依赖深度波前执行 producer；节点删除仍只有声明。
-- **F13 图变更成本**：`add_dependency` 的环检测是 O(V+E)，边增删本身是摊还 O(1)；未来 `erase_node`/`build_sub_graph`/`merge_sub_graph` 的实现需要明确遍历与异常保证成本。
-- **F14 仅声明 API 不可调用**：`erase_node`/`build_sub_graph`/`merge_sub_graph` 目前只有声明没有定义；若被调用会产生链接错误，测试只用 `decltype` 固定签名。
-- **F15 失败面**：不扩展 `errc`；失败经 handle 的 failed()/`update_result` 表达，错误类型下一阶段再定。
+- **F13 图变更成本**：`add_dependency` 的环检测是 O(V+E)，边增删本身是摊还 O(1)；`build_sub_graph`/`merge_sub_graph` 已实现（merge 先整体预检再 apply，apply 阶段只提供 basic guarantee）；`erase_node` 实现时需要明确遍历与异常保证成本。
+- **F14 仅声明 API 不可调用**：`erase_node` 目前只有声明没有定义；若被调用会产生链接错误，测试只用 `decltype` 固定签名。`build_sub_graph`/`merge_sub_graph` 已实现并有运行时用例。
+- **F15 失败面**：不扩展 `errc`；失败经 handle 的 `status() == handle_status::error`/`update_result` 表达，错误类型下一阶段再定。
 - **F16 recipe 输入链路部分完成**：`spawn_upsert_recipe` 已实现 URI/kind/依赖/producer 解析与单 `error_code`，coordinator 负责最终图校验；仍缺 `recipe_source`/priority/cache/weight/declaration_path、JSON adapter、schema/canonicalization、source update 与 stage。
 - **F17 recipe 身份**：已决定不实现 recipe hash；recipe_node/graph 不保存 revision 或 hash，`asset_data::recipe_hash()` 仅作为 legacy int 元数据保留。
-- **F18 子图仍是空派生类**：detail `recipe_sub_graph` 与 `recipe_graph` 当前完全等价；还没有候选子图特有的校验/差异信息。`build_sub_graph` 与 `merge_sub_graph` 已实现，`erase_node` 仍未实现。
+- **F18 单一 graph 类型**：已合并原 `recipe_graph`/`recipe_sub_graph`/`recipe_graph_base`；候选快照由 `unique_ptr<const recipe_graph>` 表达，不再有子图特有类型。`build_sub_graph` 返回 owned graph，`merge_sub_graph` 支持自合并 no-op；`erase_node` 仍未实现。
 - **F19 load plan 的 builder/loader/commit 已接入**：`load_plan` 由 `detail::load_plan_build` 从图与 request 派生；`detail::load_executor` 按依赖深度分波并并发执行；coordinator 负责提交与成功门控；commit 回滚仍未实现。
 - **F20 单失败域限制**：当前整个 load plan 是一个 all-or-none failure domain；多 load_closure/独立失败域以及共享 produced intermediate 节点的失败/提交语义尚未设计，见 [todo.md](todo.md)。
 - **F21 load API 已接入**：`load_coordinator` 已接入 manager 并实现队列/图校验/claims admission/波前执行/取消/进度/成功 graph commit；`load_claims::conflicts_with`/`derive_load_claims` 用于 admission；producer 执行由 `detail::load_executor` 承担，`asset_slot_set::publish`/`advance_generation` 由 commit 使用；`manager::acquire` 的后台加载仍是占位。
 
 ## 8. 本阶段的实现边界
 
-实现布局：按成员复杂度决定放哪里，而不是按类一刀切——默认特殊成员、平凡构造、单行访问器/观察者内联在头文件；带锁切换、分配、去重、多步状态或异步入口的实现放在对应 `.cpp`（manager 的 acquire/observation 入口在 `manager.cpp`，slot 存储在 `detail/asset_slot_set.cpp`，lease 在 `asset_lease.cpp`，asset_set 在 `asset_set.cpp`，recipe definition/graph/load plan 在 `detail/recipe_node.cpp`）。范围 `get`/`compute_updates` 模板定义在 `manager.hpp`，直接访问 `state_.slots`；不再有 `latest_data_of` seam。manager.hpp 因按值持有 `detail::producer_registry` 与私有 `manager::state` 而包含 detail，是唯一的公开头 detail 例外。resource 是编译型静态库，不是 header-only 库。
+实现布局：按成员复杂度决定放哪里，而不是按类一刀切——默认特殊成员、平凡构造、单行访问器/观察者内联在头文件；带锁切换、分配、去重、多步状态或异步入口的实现放在对应 `.cpp`（manager 的 acquire/observation 入口在 `manager.cpp`，slot 存储在 `detail/asset_slot_set.cpp`，lease 在 `asset_lease.cpp`，asset_set 在 `asset_set.cpp`，graph 维护在 `detail/recipe_graph.cpp`，recipe definition 在 `detail/recipe_definition.cpp`，load plan 在 `detail/load_plan.cpp`）。范围 `get`/`compute_updates` 模板定义在 `manager.hpp`，直接访问 `state_.slots`；不再有 `latest_data_of` seam。manager.hpp 因按值持有 `detail::producer_registry` 与私有 `manager::state` 而包含 detail，是唯一的公开头 detail 例外。resource 是编译型静态库，不是 header-only 库。
 
 已实现（纯机械语义）：
 
 - `asset_data` 工厂/cast/create_kind；`asset_lease` 需求计数与合并。
 - `manager::state` + `detail::asset_slot_set`：graph/slots 同一把 state mutex；slot 查找/创建/计数/generation；manager 转发。
 - manager：`get`、range `get`、`compute_updates` + `updates_diff`、`asset_contains`、`asset_generation`、`asset_count`、`asset_use_count`、同步 `acquire`（未 attach handle）、`spawn_upsert_recipe`、manager-owned producer_registry 与 load_coordinator。
-- `detail::recipe_graph_base` + `detail::recipe_graph`/`recipe_sub_graph`：节点查询、带 name 的 DAG 边、`size`/`edge_count`、`for_each_node`、环/自依赖/重复 name/重复边拒绝；无 revision/hash。
+- `detail::recipe_graph`：节点查询、带 name 的 DAG 边、`size`/`edge_count`、`for_each_node`、环/自依赖/重复 name/重复边拒绝；无 revision/hash。
 - `recipe_desc`：公开描述、嵌套 dependency/producer/params 类型、kind；`detail::recipe_definition`：不可变内容、kind、命名依赖排序/唯一性校验、node definition payload。
 - `detail::load_plan`：完整子图快照、pinned 输入、dirty/load、order、全节点 definition 校验。
-- 仅声明（未实现）：`erase_node`、`build_sub_graph`、`merge_sub_graph`。`asset_slot_set::publish`/`advance_generation`、claim admission、plan builder 与波前 producer 执行已实现。
+- 仅声明（未实现）：`erase_node`。`build_sub_graph`/`merge_sub_graph`、`asset_slot_set::publish`/`advance_generation`、claim admission、plan builder 与波前 producer 执行已实现。
 - `asset_set`：私有 lease + map + generation；acquire/update/get/pin 行为不变，构造改用 `asset_generation`。
 
 占位/未接入：
@@ -358,23 +360,23 @@ set.get(uri);                                 // 当前跟踪值
 ## 9. 下一阶段待决问题
 
 1. acquire 的后台 load 如何执行（scheduler/task）、handle 何时 attach、取消/失败如何映射到 handle。
-2. manager 发布 asset_data 的时机、generation 推进顺序与 slot `data_` 替换顺序；发布后 `get`/`compute_updates` 的非 null 与指针变化分支测试。
+2. unload（`publish(null)`）路径的发布时机、generation 语义与测试尚未定义；upsert commit 的发布时机、generation 推进顺序与 slot 替换顺序已实现。
 3. asset_set 是否需要在 update 前后维护增量 loaded/missing 计数以提供 O(changed) 统计，而不是每次 O(n) 遍历。
 4. pin 的复制成本是否可接受，是否需要双缓冲/共享 map 的写时复制快照替代“每次复制”。
 5. compute_updates 是否需要 removed 列表或 per-URI 变更原因，当前以 null 值表达清空。
 6. 需求集 release/replace：`asset_lease::erase` 已提供底层能力，asset_set 是否需要公开缩小需求的 API。
 7. 大批量 acquire 的基准与同步分块 API 是否需要。
-8. `detail::recipe_definition` 已有 producer/params/kind/命名依赖，但没有实际 producer 实现、loader 与 manager 注册；求值器如何执行 producer、manager 如何注册与热重载 recipe。
-9. `erase_node` 的级联删除如何批量清理邻接；`build_sub_graph` 的返回值构造方式（当前不可移动）；`merge_sub_graph` 直接 apply 整 sub graph 的 all-or-none 预分配/回滚策略。
+8. producer 的热注册/替换与 recipe 热重载路径尚未定义；当前 producer 在 manager 构造时一次性注入，`validate`/`execute`/`load_params` 由 `producer_registry` 转发并由求值链路调用。
+9. `erase_node` 的级联删除如何批量清理邻接；`merge_sub_graph` 在预检通过后的 apply 阶段遇到 `bad_alloc` 时如何保证 all-or-none（见 commit `TODO(transaction)`）。
 10. 专用 recipe hash 类型的 canonicalization、长度与碰撞校验如何替换当前的 int 占位。
 11. render-core 从旧 `binding/ref/uri_registry` 迁移到 `asset_data_impl_type` + manager/asset_set 方案。
 12. `recipe_desc` 的 source/priority/cache/weight/declaration_path 字段和 wire schema 如何扩展；JSON adapter 放在哪个独立 target。
 13. recipe 身份最终使用 recipe hash 还是重新引入 revision；当前 recipe node/graph 不保存任何身份版本。
 14. 候选子图如何从 detail graph + `recipe_desc` 构建，是否需要 status/diagnostics/affected_uris 等 stage 信息。
-15. `load_coordinator::pump` 如何从 `load_request` 派生 plan/claims、如何选择 pending 顺序、如何构造 stdexec 任务并回调 `on_job_finished`。
-16. commit 直接 `merge_sub_graph` + `publish` + `advance_generation` 的异常保证；失败时如何保证 graph/slots 完全不变。
+15. reload 请求的 plan/claims 派生（当前 coordinator 统一返回 `operation_not_supported`）；update 的派生、pending 顺序、stdexec 任务构造与 `on_job_finished` 回调已实现。
+16. commit 直接 `merge_sub_graph` + `publish` + `advance_generation` 的异常保证；merge 与 publish 的部分变更目前无法回滚，见 `TODO(transaction)`。
 17. load plan 是否/何时拆成多个 load_closure/失败域；共享 produced intermediate 节点的失败传播与提交归属如何定义。
-18. `producer_registry` 的初始化/发布方式；它如何与 manager 构造和 coordinator 绑定；producer 的 validate/execute/load_params 实现如何注册。
+18. producer 的热注册/替换如何发布；当前 registry 由 manager 构造时一次性注入且不可变，validate/execute/load_params 已实现。
 
 ## 10. 构建与测试
 
@@ -390,7 +392,7 @@ ctest --test-dir /tmp/cyberverse-resource-model-test --output-on-failure
 
 测试分三层：
 
-- 编译期契约：`static_assert` 钉住 asset_data 非多态/final/工厂/cast/无 generation 访问器、`asset_data_impl_type`、manager acquire tuple、range get 返回 map、`compute_updates` 接受 pair 序列与调用方 map、`updates_diff` 形状、旧 `multi_get_result`/async load 入口/manager 旧名不存在、asset_set 的 acquire/update/get/pin 形状、detail recipe 依赖视图/边 API、recipe_desc aggregate/字段类型、detail recipe_definition/accessor、node definition payload、detail recipe_graph/sub_graph 共享 base API 与不可拷贝/移动、detail load_plan move-only/accessor、erase/build/merge `decltype`、asset_slot_set/load_request/claims/job/coordinator/producer_registry 的 `decltype` 契约、asset_set::snapshot 可复制、lease 不暴露 `get()`。
-- 运行时结构：lease 需求计数、manager acquire tuple、range get generation、compute_updates、asset_set acquire/update/pin、detail recipe DAG（节点去重、边拒绝、边删除与正反邻接）、recipe_desc 默认值、detail recipe_definition 排序去重、node definition 挂载/替换、detail load_plan 合法/非法构造、detail recipe_sub_graph 共享 base。
-- 测试不 odr-use 仅声明的新 load/coordinator/producer API，避免链接失败。
+- 编译期契约：`static_assert` 钉住 asset_data 非多态/final/工厂/cast/无 generation 访问器、`asset_data_impl_type`、manager acquire tuple、range get 返回 map、`compute_updates` 接受 pair 序列与调用方 map、`updates_diff` 形状、旧 `multi_get_result`/async load 入口/manager 旧名不存在、asset_set 的 acquire/update/get/pin 形状、detail recipe 依赖视图/边 API、recipe_desc aggregate/字段类型、detail recipe_definition/accessor、node definition payload、detail recipe_graph 不可拷贝/移动与 build/merge 形状、detail load_plan move-only/accessor、erase/build/merge `decltype`、asset_slot_set/load_request/claims/job/coordinator/producer_registry 的 `decltype` 契约、asset_set::snapshot 可复制、lease 不暴露 `get()`。
+- 运行时结构：lease 需求计数、manager acquire tuple、range get generation、compute_updates、asset_set acquire/update/pin、detail recipe DAG（节点去重、边拒绝、边删除与正反邻接）、recipe_desc 默认值、detail recipe_definition 排序去重、node definition 挂载/替换、detail load_plan 合法/非法构造、detail recipe_graph 自合并 no-op。
+- 测试只对仍只有声明的 `erase_node` 做 `decltype` 断言、不 odr-use；coordinator/plan/producer API 有编译期断言与运行时用例。
 - RTTI 探针：`cyberverse_resource_rtti_free_probe` 以 `-fno-rtti` 编译公共头（OBJECT 目标，不链接）。

@@ -55,8 +55,8 @@ struct load_request {
   /**
    * @brief Changed/new definitions for an update request.
    *
-   * Definitions are immutable shared values. Duplicate target URIs are not
-   * expected; the future derivation validates conflicts.
+   * Definitions are immutable shared values. Duplicate target URIs are
+   * rejected when the plan is derived.
    */
   std::vector<std::shared_ptr<const recipe_definition>> definitions;
 

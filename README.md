@@ -84,20 +84,23 @@ GLM.
     up empty. All operations are non-thread-safe; the demand counters
     themselves are atomic.
   - `detail::recipe_graph` / `detail::recipe_node` form an internal DAG of
-    named dependency edges. `detail::recipe_graph` and
-    `detail::recipe_sub_graph` share `detail::recipe_graph_base`:
-    `add_node(uri)`, `add_node(uri, definition)`, `contains`, `find`,
+    named dependency edges. One graph type represents both the committed graph
+    and an owned candidate snapshot; `detail::load_plan` stores the snapshot as
+    a `unique_ptr<const recipe_graph>`. The graph provides `add_node(uri)`,
+    `add_node(uri, definition)`, `contains`, `find`,
     `add_dependency(dependent, name, dependency)` and
     `remove_dependency(dependent, name)`/`remove_dependency(dependent,
     dependency)` (duplicate names/edges, self-edges, and cycles rejected),
     `size`, `edge_count`, and read-only `for_each_node`. Nodes expose read-only
     name→node `dependencies()`, a `dependency(name)` lookup, `dependents()`, and
     an optional immutable definition. There is no revision counter or bump
-    logic. Node erasure with transitive-dependent cascading, dependency-closure
-    `build_sub_graph`, and overwrite-with-cycle-check `merge_sub_graph` are
-    **declared on the base but not implemented yet**.
-    The types live in `detail/recipe_node.hpp`, `detail/recipe_graph.hpp`,
-    `detail/recipe_sub_graph.hpp`, and `detail/recipe_graph_base.hpp`.
+    logic. The graph is non-copyable and non-movable; node erasure with
+    transitive-dependent cascading is **declared but not implemented yet**.
+    Dependency-closure `build_sub_graph` returns a new owned graph through
+    `unique_ptr`, and overwrite-with-cycle-check `merge_sub_graph` prevalidates
+    the complete post-merge adjacency before mutating; merging a graph into
+    itself is a no-op.
+    The types live in `detail/recipe_node.hpp` and `detail/recipe_graph.hpp`.
   - `recipe_desc` (in `recipe_desc.hpp`) describes one recipe: `uri_text`,
     explicit output `kind`, `role` (`intermediate`/`terminal`), named text
     `dependencies`, and a nested `producer_type` with `id`, `version`, and
@@ -120,28 +123,26 @@ GLM.
     no source, priority, hash, or fingerprint; `manager::spawn_upsert_recipe`
     converts `recipe_desc` into it before submitting the update request.
   - `detail::load_plan` (in `detail/load_plan.hpp`) is an immutable, move-only
-    snapshot for one update/reload: it owns a `detail::recipe_sub_graph`
+    snapshot for one update/reload: it owns a `detail::recipe_graph`
     closure whose nodes all carry definitions, pins read-only dependency
     `shared_ptr<asset_data>` inputs, and stores dirty/load URI sets plus the
     dependency-first load order. The whole plan is one failure domain in this
     stage: any load-node failure fails the plan and nothing is published. The
     plan is detailed enough for commit to apply its whole subgraph directly.
-  - `detail::recipe_sub_graph` (in `detail/recipe_sub_graph.hpp`) is the
-    internal candidate-subgraph type, equivalent to `detail::recipe_graph`.
-    The former external-dependency ledger and `validate()` entry point are
-    removed.
-  - `generation_type` is the manager's publication epoch: a future publication
-    pass increments it when it replaces published asset data. It is not stored
+  - `generation_type` is the manager's publication epoch: a successful commit
+    increments it when it replaces published asset data. It is not stored
     on the data; `compute_updates` compares `shared_ptr<asset_data>` identity.
   - `detail::load_request`, `detail::load_claims`, `detail::load_job`,
     `detail::load_coordinator`, and `detail::load_executor` are internal
     loading types. `load_coordinator` implements queueing (`spawn_load`), graph
     validation and claim-based admission (`pump`), wavefront execution, and
-    success-gated graph commit (`on_job_finished`). Each job is spawned into a
-    coordinator-owned `stdexec::counting_scope` and runs
-    `detail::load_executor::async_evaluate_plan` on the caller-initialized
-    `default_scheduler()`; the coordinator destructor requests stop, closes the
-    scope, and joins every in-flight job. `load_executor` groups load nodes by
+    success-gated graph commit (`on_job_finished`). Each admitted request is one
+    `detail::load_job` holding the shared immutable plan, claims, terminal
+    result, completion state, and lifecycle state. Jobs are submitted to a
+    coordinator-owned `runtime::execution::task_scope` (created lazily through
+    `default_scheduler().make_scope()`) and run
+    `detail::load_executor::async_evaluate_plan` on that pool; the coordinator
+    destructor requests stop, closes the scope, and joins every in-flight job. `load_executor` groups load nodes by
     dependency depth, runs each wave with `execution::async_when_all`, keeps
     results in `load_order()`-indexed slots, and reports progress per wave; the
     first producer failure stops the wave, waits for siblings, skips later
@@ -152,8 +153,9 @@ GLM.
     inputs, executes with `{name, asset_data}` inputs as a stdexec task, and
     loads typed parameters from JSON text. `detail::producer_registry` is the
     implemented manager-owned lookup table. The scheduler must be initialized
-    by the caller, and managers must be destroyed before the scheduler is
-    closed.
+    by the caller. `scheduler::close()` cancels and joins every child scope
+    before releasing the pool, so the manager may outlive the scheduler object;
+    destroying the manager concurrently with `close()` is not allowed.
   - `manager` is the top-level facade. It owns an immutable
     `detail::producer_registry`, a `detail::load_coordinator`, and a private
     nested `state` holding the recipe
@@ -336,14 +338,15 @@ members are split by complexity: very simple members are inline in the headers,
 while non-trivial operations live in the matching `.cpp` (`manager.cpp` for the
 manager acquire/observation entry points, `detail/asset_slot_set.cpp` for slot
 storage, `asset_lease.cpp` for lease bookkeeping, `asset_set.cpp` for the
-publisher, and `detail/recipe_node.cpp` for recipe-definition normalization, graph
-maintenance, and load-plan validation).
+publisher, `detail/recipe_graph.cpp` for graph node/edge maintenance,
+`detail/recipe_definition.cpp` for recipe-definition normalization, and
+`detail/load_plan.cpp` for load-plan validation).
 
 - Public data model headers: `asset_data`, `asset_lease`, `asset_set`
   (including `asset_set::snapshot`), `recipe_desc`, `producer_base`, and `manager`.
 - Internal detail headers: `asset_slot`, `asset_slot_set`,
-  `recipe_node`, `recipe_definition`, `recipe_graph`, `recipe_sub_graph`,
-  `recipe_graph_base`, `load_plan`, `load_request`, `load_claims`, `load_job`,
+  `recipe_node`, `recipe_definition`, `recipe_graph`, `load_plan`,
+  `load_request`, `load_claims`, `load_job`,
   `load_coordinator`, `producer`, `producer_registry`, and `uri_syntax`.
 - `manager.hpp` includes `detail/producer_registry.hpp`,
   `detail/asset_slot_set.hpp`, and `detail/recipe_graph.hpp` because the private

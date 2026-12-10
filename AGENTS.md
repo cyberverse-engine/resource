@@ -67,51 +67,52 @@
 - `version.hpp` owns `generation_type` and `initial_generation` (0);
   `revision_type`, `no_revision`, and `no_generation` were removed. A manager
   generation is the epoch of its published asset-data table, not a field of
-  `asset_data`: a future publication pass increments it under the write lock,
-  while `compute_updates` detects a changed value by
+  `asset_data`: a successful commit increments it under the write lock, while
+  `compute_updates` detects a changed value by
   `std::shared_ptr<asset_data>` identity. Recipe identity (content hash vs
   revision) is still undecided and is deliberately absent from the recipe
   graph/node API.
-- `detail::recipe_graph_base` (in `detail/recipe_graph_base.hpp`) is the
-  internal node-management base of `detail::recipe_graph` and
-  `detail::recipe_sub_graph`. It owns stable-address `detail::recipe_node`
-  objects keyed by URI and maintains symmetric adjacency. All recipe graph
-  types are detail and are not part of the public surface.
+- `detail::recipe_graph` (in `detail/recipe_graph.hpp`) is the internal
+  URI-keyed node graph used for both the committed manager graph and owned
+  candidate snapshots. It owns stable-address `detail::recipe_node` objects and
+  maintains symmetric named adjacency. A candidate snapshot such as the one in
+  `detail::load_plan` is just a `const recipe_graph` owned through
+  `std::unique_ptr`; there is no separate subgraph type or base class.
   - Implemented: `add_node(uri)`, `add_node(uri, definition)`, `contains(uri)`,
     `find(uri)` (const and non-const),
     `add_dependency(dependent, name, dependency)`,
     `remove_dependency(dependent, name)` and the URI convenience overload,
-    `size()`, `edge_count()`, and read-only `for_each_node`. The
-    definition-aware overload attaches or replaces the node's immutable
-    definition payload without touching its edges. `add_dependency` requires
-    both nodes to exist and a non-empty unique name; it rejects missing nodes,
-    duplicate names, duplicate edges to the same node, self-edges, and cycles.
-    Edges are symmetric; a `bad_alloc` during the second adjacency insertion
-    rolls the first one back.
+    `size()`, `edge_count()`, `for_each_node`,
+    `build_sub_graph(span<const uri>)`, and
+    `merge_sub_graph(const recipe_graph&)`. The definition-aware overload
+    attaches or replaces the node's immutable definition payload without
+    touching its edges. `add_dependency` requires both nodes to exist and a
+    non-empty unique name; it rejects missing nodes, duplicate names, duplicate
+    edges to the same node, self-edges, and cycles. Edges are symmetric; a
+    `bad_alloc` during the second adjacency insertion rolls the first one back.
+    `build_sub_graph` returns the dependency closure of the existing roots as
+    a new owned graph through `std::unique_ptr<recipe_graph>` (missing roots
+    are ignored); the graph itself is never moved.
+    `merge_sub_graph` overwrites same-URI nodes (preserving target dependents,
+    dropping the old node's outgoing dependencies, and installing the incoming
+    dependencies), auto-creates missing dependency nodes, and rejects the whole
+    merge with `false` and no change if it would create a cycle. Merging a graph
+    into itself is a no-op that returns true. It prevalidates the complete
+    post-merge adjacency before mutating, but its apply phase only gives the
+    basic guarantee (see the commit transaction TODO).
   - Declared only in this stage (no definitions; do not call):
     `erase_node(uri)` and `erase_node(span<const uri>)` cascade to all
     transitive dependents and remove every touching edge (missing URIs are
-    ignored); `build_sub_graph(span<const uri>)` returns the dependency closure
-    of the existing roots as a `detail::recipe_sub_graph` (missing roots are
-    ignored); `merge_sub_graph(const recipe_sub_graph&)` overwrites same-URI
-    nodes (preserving target dependents, dropping the old node's outgoing
-    dependencies, and installing the incoming dependencies), auto-creates
-    missing dependency nodes, and rejects the whole merge with `false` and no
-    change if it would create a cycle.
+    ignored).
   - Nodes expose a read-only `dependencies()` name→node map,
     `dependency(name)`, and `dependents()` node set. Iteration order is
     unspecified and views are invalidated by the next edge mutation or node
     erasure. The name is the producer input port; the dependency URI remains
     the graph identity. There is no revision or synchronization.
-- `detail::recipe_node` (in `detail/recipe_node.hpp`) is owned by the base; it
+- `detail::recipe_node` (in `detail/recipe_node.hpp`) is owned by the graph; it
   exposes its URI, the two adjacency views, and an optional immutable
   `std::shared_ptr<const detail::recipe_definition>` through `definition()`.
   Nodes are non-copyable/non-movable.
-- `detail::recipe_graph` (in `detail/recipe_graph.hpp`) and
-  `detail::recipe_sub_graph` (in `detail/recipe_sub_graph.hpp`) are internal
-  classes over `detail::recipe_graph_base`; they are exactly equivalent in this
-  stage. The former subgraph external-dependency ledger, `validate()`, and
-  `external_dependency_count()` were removed.
 - `recipe_desc` (in `recipe_desc.hpp`) remains the only public recipe
   description type; `producer_base` is the public producer interface. It
   carries `uri_text`, an explicit output `kind`, `recipe_role` (still an
@@ -134,7 +135,7 @@
   owns the `recipe_desc` -> definition conversion before submitting the request.
 - `detail::load_plan` (in `detail/load_plan.hpp`) is the immutable, move-only
   execution snapshot for one loading operation:
-  - it owns `std::unique_ptr<const detail::recipe_sub_graph>`;
+  - it owns `std::unique_ptr<const detail::recipe_graph>`;
   - `dirty_nodes()` is the recompute set, `load_nodes()` is the full produced
     set, `materialized_inputs()` pins read-only dependency
     `std::shared_ptr<asset_data>` values, and `load_order()` is dependency-first;
@@ -158,9 +159,15 @@
     subgraph because commit applies it directly. `pump()` derives claims for
     every candidate plan and defers a request that conflicts with any active
     job; multiple non-conflicting jobs may run at once.
-  - `load_job`/`load_result` (`detail/load_job.hpp`): active job with a
-    move-only plan, claims, result, runtime handle, and lifecycle state. The
-    queue stores `load_request`, not `load_job`.
+  - `load_job`/`load_result` (`detail/load_job.hpp`): the coordinator's active
+    registry record, keyed by submission sequence. It holds the request, the
+    shared immutable plan snapshot, derived claims, the terminal
+    `load_result`, the completion state shared with the caller's typed handle,
+    and a `load_job_state`. `on_job_finished()` stores the result on the job and
+    advances `running` -> `committing` -> `completed`/`failed`/`cancelled`
+    before releasing it, so commit reads the job instead of a separate
+    plan/result pair. The job stores no handle; the returned handle belongs to
+    the caller. The queue stores `load_request`, not `load_job`.
   - `load_coordinator` (`detail/load_coordinator.hpp`/`.cpp`): manager-owned
     queue/validation/commit coordinator. `spawn_load(load_request)` creates a
     typed `handle<std::expected<void, std::error_code>>`, assigns a sequence,
@@ -168,21 +175,39 @@
     under the state shared lock (duplicate targets, missing dependencies, and
     cycles), derives claims, and admits every non-conflicting request; a
     request whose provider is still pending/active is deferred. Each admitted
-    job is spawned into a coordinator-owned `stdexec::counting_scope` while the
-    coordinator mutex is held, so admission and scope closure cannot interleave;
-    the job body starts asynchronously on `default_scheduler()`. The job runs
+    job is submitted through the coordinator's `runtime::execution::task_scope`
+    while the coordinator mutex is held, so admission and scope closure cannot
+    interleave; the submission starts on the pool and the scope joins it;
+    the job body starts asynchronously on `default_scheduler()`. The coordinator
+    owns one lazily created `runtime::execution::task_scope` for all of its jobs
+    (created by `default_scheduler().make_scope()` on the first admitted job, so
+    a manager may be constructed before the scheduler is initialized;
+    `make_scope()` throws `std::system_error(not_initialized)` in that state, so
+    `spawn_job_locked()` catches it and returns the carried error code to keep
+    the coordinator's error-code contract); the scope
+    keeps the pool handle and is drained by `scheduler::close()` as well. The job runs
     `detail::async_evaluate_plan`, then `on_job_finished()` commits the
     validated update under the state unique lock on success or leaves the graph
     unchanged on failure. `on_job_finished()` is `noexcept`; allocation failures
     during commit and stopped job completions are reported through the handle
     instead of unwinding. Cancellation uses the observer state's stop token: it
     is forwarded to the execution waves, so `handle::cancel()` stops in-flight
-    producers and prevents later waves from starting. The destructor requests
+    producers and prevents later waves from starting. `pump()` also checks
+    `completion->stop_requested()` for each candidate request after its plan
+    builds and before admission/spawn: a request cancelled while deferred is
+    completed with `operation_canceled` without entering `active_`, dispatching
+    a job, or calling a producer. Planning still runs first, so an invalid plan
+    keeps reporting its own error, and the check is advisory because
+    cancellation can still arrive after admission. Cancelling a deferred
+    request does not wake `pump()`; it is observed on the next pump triggered by
+    a new submission or another job's completion. The destructor requests
     stop for every active job, closes the scope, and joins every in-flight job
-    (blocking), so the manager must be destroyed before
-    `default_scheduler().close()`. Coordinator mutex is outer, manager state
-    mutex inner; job spawning holds the coordinator mutex, and completion
-    callbacks re-enter it only after it is released.
+    (blocking). `scheduler::close()` now also cancels and joins every child scope
+    before releasing the pool, so a manager that outlives the scheduler is safe;
+    destroying the manager concurrently with `close()` is still not allowed.
+    Coordinator mutex is outer, manager state mutex inner; job spawning holds the
+    coordinator mutex, and completion callbacks re-enter it only after it is
+    released.
   - `load_executor` (`detail/load_executor.hpp`/`.cpp`) is the wavefront
     executor. `build_execution_layout(plan)` assigns every load node the depth
     `1 + max(dependency depth)` and groups nodes into waves; dependencies
@@ -194,8 +219,7 @@
     mutated map. The task is one atomic failure domain: the first producer
     failure stops the wave, waits for its siblings, and returns that error
     without starting later waves; cancellation before a wave returns
-    `operation_canceled`; an unavailable scheduler returns `not_initialized`.
-    It never commits, publishes, or advances a generation. Progress is reported
+    `operation_canceled`. It never commits, publishes, or advances a generation. Progress is reported
     per completed wave through an optional callback.
   - `producer_base` (public `producer_base.hpp`, namespace
     `cyberverse::resource`): URI-agnostic producer interface with nested
@@ -224,8 +248,9 @@
   both. manager separately owns a `detail::producer_registry producers_`
   declared before `state_`, so producer implementations outlive definitions in
   the graph, and a `std::unique_ptr<detail::load_coordinator> coordinator_`
-  declared after `state_`. The coordinator receives `manager::state&` and a
-  `const producer_registry&`. manager.hpp includes
+  declared after `state_`. The coordinator receives only `manager::state&`;
+  producer resolution happens in `manager::make_recipe_definition()` before a
+  request reaches the coordinator. manager.hpp includes
   `detail/asset_slot_set.hpp`, `detail/recipe_graph.hpp`, and
   `detail/producer_registry.hpp` because those members are held by value; the
   coordinator is held through a unique pointer to break the header cycle.
@@ -264,29 +289,31 @@
     `detail/asset_slot_set.cpp`, `asset_lease.cpp`, `asset_set.cpp`,
     `detail/load_claims.cpp`, `detail/load_coordinator.cpp`,
     `detail/load_executor.cpp`, `detail/producer_registry.cpp`,
-    `detail/recipe_node.cpp`): anything with lock hand-offs, allocation, dedupe,
-    multi-step
-    state, or an async operation entry point (the manager acquire/observation
-    entry points, slot creation, lease copy/move/merge/erase bookkeeping, the
-    asset-set acquire/update/pin bookkeeping, recipe definition normalization,
-    graph node/edge maintenance, and load-plan validation). The intentional
+    `detail/recipe_definition.cpp`, `detail/load_plan.cpp`,
+    `detail/recipe_graph.cpp`): anything with lock
+    hand-offs, allocation, dedupe, multi-step state, or an async operation
+    entry point (the manager acquire/observation entry points, slot creation,
+    lease copy/move/merge/erase bookkeeping, the asset-set acquire/update/pin
+    bookkeeping, graph node/edge maintenance, recipe definition normalization,
+    and load-plan validation). The intentional
     header exceptions are the constrained range `manager::get` and
     `manager::compute_updates` templates, which must be visible at the call
     site; keep their bodies minimal (one lock, one iteration, result fill).
   Keep `manager.cpp`, `detail/asset_slot_set.cpp`, `asset_lease.cpp`,
   `asset_set.cpp`, `detail/load_claims.cpp`, `detail/load_coordinator.cpp`,
-  `detail/load_executor.cpp`, `detail/producer_registry.cpp`, and
-  `detail/recipe_node.cpp` in `SOURCE_FILES`.
+  `detail/load_executor.cpp`, `detail/producer_registry.cpp`,
+  `detail/recipe_definition.cpp`, `detail/load_plan.cpp`, and
+  `detail/recipe_graph.cpp` in `SOURCE_FILES`.
   Do not blanket move a whole class into headers or into a `.cpp`; apply
   this rule per member and keep the Doxygen documentation in the header.
 - `manager` privately holds one nested `state`, whose `mutex`
   protects the recipe graph, the `asset_slot_set`, and the published slot data.
   `get()`/`get(range)`/`compute_updates()`/`asset_contains`/`asset_count`/
   `asset_use_count` take the shared lock; `acquire` takes the shared lock on
-  its hit path and the unique lock only to create a missing slot. The future
-  publish/reaping pass replaces slot data and advances the slot-set generation
-  inside that unique lock. `asset_generation` reads the slot-set atomic
-  generation without the state lock. Public manager method names are
+  its hit path and the unique lock only to create a missing slot. The commit
+  path (and the future reaping pass) replaces slot data and advances the
+  slot-set generation inside that unique lock. `asset_generation` reads the
+  slot-set atomic generation without the state lock. Public manager method names are
   `asset_contains`, `asset_generation`, and `asset_use_count`; the old
   unprefixed names are gone. `asset_count` is unchanged.
   - Single `get(uri)` returns the current `std::shared_ptr<asset_data>` (null
@@ -302,7 +329,8 @@
     and never copied, and a null mapped value means the URI is currently
     unloaded. `asset_set` passes its tracked map directly.
   - Do not expose the private manager state or recipe graph; additional recipe
-    query/edit APIs and the publication path are next-stage work.
+    query/edit APIs remain next-stage work. Commit-time publication goes
+    through `load_coordinator::commit_plan`.
 - Acquire is deliberately **synchronous in its demand registration**; do not
   add `async_acquire` or `start_acquire` back. It is a pure in-memory operation
   (hash lookup, atomic demand count, occasional map insertion, one lease-map
@@ -374,7 +402,7 @@
   with optional generation), `manager::compute_updates`, `manager::asset_contains`,
   `manager::asset_generation`, `manager::asset_use_count`, `manager::asset_count`,
   the multi-URI `asset_lease` bookkeeping, the `asset_set`
-  acquire/update/get/pin bookkeeping, the detail recipe graph base node/edge
+  acquire/update/get/pin bookkeeping, the detail recipe graph node/edge
   API, `recipe_desc`, `detail::recipe_definition`, the validated
   `detail::load_plan` data type, `manager::spawn_upsert_recipe`, coordinator
   queue/graph-validation/claims-admission/wavefront-execution/commit/cancel/
@@ -384,7 +412,7 @@
   coordinator are wired into manager. Producer execution, plan building, claim
   admission, commit-time publication, and generation advancement are
   implemented, including `asset_slot_set::publish`/`advance_generation`.
-  `build_sub_graph` and `merge_sub_graph` are implemented on the graph base;
+  `build_sub_graph` and `merge_sub_graph` are implemented on the graph;
   only `erase_node` remains declaration-only. The
   `manager::acquire` background load task, reaping, recipe
   source/priority/hash/import/stage, recipe payload/evaluation, and additional
@@ -410,10 +438,10 @@
   caller map passed directly (pointer-identity diff),
   `manager::asset_use_count`, multi-URI lease
   copy/move/merge/erase (including duplicate-URI copy and move merges), the
-  asset_set acquire/update/pin behavior, the shared recipe graph base API
+  asset_set acquire/update/pin behavior, the `detail::recipe_graph` API
   (node dedupe, named edges, duplicate name/URI/self/cycle rejection, symmetric
-  adjacency, name/URI removal) for both `detail::recipe_graph` and
-  `detail::recipe_sub_graph`, the `recipe_desc` nested field/kind/default/
+  adjacency, name/URI removal, dependency-closure extraction, and self/candidate
+  merging), the `recipe_desc` nested field/kind/default/
   aggregate contract, `detail::recipe_definition` kind/named-dependency
   normalization, node definition attachment, valid/invalid
   `detail::load_plan` construction, the manager/asset_slot_set API shape,
@@ -426,8 +454,7 @@
   `test/load_executor_test.cpp` covers the wavefront layout (chain, diamond,
   materialized inputs, empty plan), ordered results, real overlap of
   independent nodes, first-error sibling cancellation and skipped later waves,
-  entry/running cancellation, null results, uninitialized scheduler, and a null
-  plan. `resource_model_test.cpp` additionally covers handle progress, manager
+  entry/running cancellation, null results, and a null plan. `resource_model_test.cpp` additionally covers handle progress, manager
   cancellation without commit/generation change, and manager destruction with
   an in-flight job.
   Runtime is resolved by

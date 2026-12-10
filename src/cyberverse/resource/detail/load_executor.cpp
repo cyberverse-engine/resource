@@ -152,7 +152,7 @@ execution_layout build_execution_layout(const load_plan& plan) {
 }
 
 stdexec::task<load_result> async_evaluate_plan(std::shared_ptr<const load_plan> plan,
-                                               runtime::execution::scheduler& scheduler,
+                                               runtime::execution::pool_scheduler scheduler,
                                                load_execution_context context) {
   load_result result;
   if (!plan) {
@@ -161,14 +161,6 @@ stdexec::task<load_result> async_evaluate_plan(std::shared_ptr<const load_plan> 
   }
   if (context.stop.stop_requested()) {
     result.error = std::make_error_code(std::errc::operation_canceled);
-    co_return result;
-  }
-
-  const auto pool = scheduler.pool_scheduler();
-  if (!pool) {
-    // The caller must initialize the scheduler before the coordinator can start
-    // a job. Report the same lifecycle error the old submit path produced.
-    result.error = runtime::execution::make_error_code(runtime::execution::scheduler_errc::not_initialized);
     co_return result;
   }
 
@@ -210,7 +202,7 @@ stdexec::task<load_result> async_evaluate_plan(std::shared_ptr<const load_plan> 
     }
 
     try {
-      co_await runtime::execution::async_when_all(std::move(nodes), *pool, context.stop);
+      co_await runtime::execution::async_when_all(std::move(nodes), scheduler, context.stop);
     } catch (const std::system_error& error) {
       // First producer failure: the wave composition already stopped and
       // joined its siblings. Discard partial values; the plan is one atomic

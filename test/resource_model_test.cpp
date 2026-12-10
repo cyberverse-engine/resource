@@ -43,12 +43,29 @@
 #include "cyberverse/resource/detail/recipe_definition.hpp"
 #include "cyberverse/resource/detail/recipe_graph.hpp"
 #include "cyberverse/resource/detail/recipe_node.hpp"
-#include "cyberverse/resource/detail/recipe_sub_graph.hpp"
+#include "cyberverse/runtime/execution/error.hpp"
 #include "cyberverse/runtime/execution/scheduler.hpp"
 
 // The data model is not tied to one concrete data type. These stubs stand in
 // for the real kind implementations that modules such as render-core will
 // register through asset_data_impl_type specializations.
+namespace {
+
+/**
+ * @brief Whether @p handle reports a terminal observation status.
+ *
+ * handle no longer exposes done(); tests that only care about "terminal or not"
+ * use this helper instead of repeating the two non-terminal status values.
+ */
+template <typename Handle>
+bool observed_terminal(const Handle& handle) {
+  const auto status = handle.status();
+  return status != cyberverse::runtime::execution::handle_status::running &&
+         status != cyberverse::runtime::execution::handle_status::unattached;
+}
+
+} // namespace
+
 namespace resource_model_test {
 
 struct mesh_data_stub {
@@ -409,15 +426,13 @@ static_assert(std::ranges::input_range<recipe_node::node_set>);
 static_assert(std::is_same_v<decltype(std::declval<const recipe_node&>().dependency(std::declval<std::string_view>())),
                              recipe_node*>);
 
-// recipe_graph and recipe_sub_graph share the same base API. Subgraphs are
-// movable so build_sub_graph can return by value; the live graph stays fixed.
+// A recipe graph is a fixed node registry: build_sub_graph returns a separate
+// owned graph, so the graph itself never moves and its node addresses stay
+// valid.
 static_assert(std::is_default_constructible_v<recipe_graph>);
 static_assert(!std::is_copy_constructible_v<recipe_graph>);
 static_assert(!std::is_move_constructible_v<recipe_graph>);
-static_assert(std::is_default_constructible_v<recipe_sub_graph>);
-static_assert(!std::is_copy_constructible_v<recipe_sub_graph>);
-static_assert(std::is_move_constructible_v<recipe_sub_graph>);
-static_assert(!std::is_move_assignable_v<recipe_sub_graph>);
+static_assert(!std::is_move_assignable_v<recipe_graph>);
 
 static_assert(std::is_same_v<decltype(std::declval<recipe_graph&>().add_node(std::declval<uri>())), recipe_node&>);
 static_assert(std::is_same_v<decltype(std::declval<recipe_graph&>().erase_node(std::declval<uri>())), void>);
@@ -438,26 +453,17 @@ static_assert(
                    bool>);
 static_assert(
     std::is_same_v<decltype(std::declval<const recipe_graph&>().build_sub_graph(std::declval<std::span<const uri>>())),
-                   recipe_sub_graph>);
+                   std::unique_ptr<recipe_graph>>);
 static_assert(
-    std::is_same_v<decltype(std::declval<recipe_graph&>().merge_sub_graph(std::declval<const recipe_sub_graph&>())),
-                   bool>);
+    std::is_same_v<decltype(std::declval<recipe_graph&>().merge_sub_graph(std::declval<const recipe_graph&>())), bool>);
 static_assert(std::is_same_v<decltype(std::declval<const recipe_graph&>().size()), std::size_t>);
 static_assert(std::is_same_v<decltype(std::declval<const recipe_graph&>().edge_count()), std::size_t>);
 
-static_assert(std::is_same_v<decltype(std::declval<recipe_sub_graph&>().add_node(std::declval<uri>())), recipe_node&>);
-static_assert(
-    std::is_same_v<decltype(std::declval<recipe_sub_graph&>().erase_node(std::declval<std::span<const uri>>())), void>);
-static_assert(std::is_same_v<decltype(std::declval<recipe_sub_graph&>().add_dependency(
-                                 std::declval<uri>(), std::declval<std::string>(), std::declval<uri>())),
-                             bool>);
-static_assert(std::is_same_v<
-              decltype(std::declval<const recipe_sub_graph&>().build_sub_graph(std::declval<std::span<const uri>>())),
-              recipe_sub_graph>);
+static_assert(std::is_same_v<decltype(std::declval<recipe_graph&>().add_node(
+                                 std::declval<uri>(), std::declval<std::shared_ptr<const recipe_definition>>())),
+                             recipe_node&>);
 static_assert(!HasRecipeValidate<recipe_graph>);
-static_assert(!HasRecipeValidate<recipe_sub_graph>);
 static_assert(!HasExternalDependencyCount<recipe_graph>);
-static_assert(!HasExternalDependencyCount<recipe_sub_graph>);
 
 // recipe_desc is a copyable description DTO. Its recipe-specific helper types
 // are nested so they do not add namespace-level names.
@@ -515,12 +521,6 @@ static_assert(std::is_constructible_v<recipe_definition,
                                       recipe_desc::producer_type>);
 static_assert(std::is_same_v<decltype(std::declval<const recipe_node&>().definition()),
                              std::shared_ptr<const recipe_definition>>);
-static_assert(std::is_same_v<decltype(std::declval<recipe_graph&>().add_node(
-                                 std::declval<uri>(), std::declval<std::shared_ptr<const recipe_definition>>())),
-                             recipe_node&>);
-static_assert(std::is_same_v<decltype(std::declval<recipe_sub_graph&>().add_node(
-                                 std::declval<uri>(), std::declval<std::shared_ptr<const recipe_definition>>())),
-                             recipe_node&>);
 
 // load_plan is an immutable, move-only snapshot: one failure domain in
 // this stage, with pinned inputs and a dependency-first load order.
@@ -529,12 +529,12 @@ static_assert(std::is_nothrow_move_constructible_v<load_plan>);
 static_assert(std::is_same_v<load_plan::uri_set, std::unordered_set<uri>>);
 static_assert(std::is_same_v<load_plan::input_map, std::unordered_map<uri, std::shared_ptr<asset_data>>>);
 static_assert(std::is_constructible_v<load_plan,
-                                      std::unique_ptr<const recipe_sub_graph>,
+                                      std::unique_ptr<const recipe_graph>,
                                       load_plan::uri_set,
                                       load_plan::uri_set,
                                       load_plan::input_map,
                                       std::vector<uri>>);
-static_assert(std::is_same_v<decltype(std::declval<const load_plan&>().sub_graph()), const recipe_sub_graph&>);
+static_assert(std::is_same_v<decltype(std::declval<const load_plan&>().sub_graph()), const recipe_graph&>);
 static_assert(std::is_same_v<decltype(std::declval<const load_plan&>().dirty_nodes()), const load_plan::uri_set&>);
 static_assert(std::is_same_v<decltype(std::declval<const load_plan&>().load_nodes()), const load_plan::uri_set&>);
 static_assert(
@@ -623,14 +623,20 @@ static_assert(
     std::is_same_v<decltype(std::declval<const load_claims&>().conflicts_with(std::declval<const load_claims&>())),
                    bool>);
 
-// An active job owns a move-only plan and its derived claims.
-static_assert(!std::is_copy_constructible_v<load_job>);
+// An active job owns its immutable plan snapshot, derived claims, terminal
+// result, and the completion state shared with the caller's handle.
+static_assert(std::is_aggregate_v<load_job>);
 static_assert(std::is_move_constructible_v<load_job>);
 static_assert(std::is_same_v<decltype(load_job::request), load_request>);
-static_assert(std::is_same_v<decltype(load_job::plan), load_plan>);
+static_assert(std::is_same_v<decltype(load_job::plan), std::shared_ptr<const load_plan>>);
 static_assert(std::is_same_v<decltype(load_job::claims), load_claims>);
 static_assert(std::is_same_v<decltype(load_job::result), load_result>);
+static_assert(std::is_same_v<decltype(load_job::completion), std::shared_ptr<load_job::completion_state_type>>);
 static_assert(std::is_same_v<decltype(load_job::state), load_job_state>);
+static_assert(std::is_same_v<load_job::outcome_type, std::expected<void, std::error_code>>);
+static_assert(std::is_same_v<load_job::handle_type,
+                             cyberverse::runtime::execution::handle<std::expected<void, std::error_code>>>);
+static_assert(std::is_same_v<load_coordinator::load_handle_type, load_job::handle_type>);
 static_assert(std::is_same_v<decltype(load_result::values), std::unordered_map<uri, std::shared_ptr<asset_data>>>);
 static_assert(std::is_same_v<decltype(load_result::error), std::error_code>);
 
@@ -1256,7 +1262,7 @@ TEST_CASE("load_plan stores a validated closure", "[resource][model]") {
       &resource_model_test::test_producer(),
       recipe_desc::producer_type{ .id = "texture.decode", .version = 1, .params = {} });
 
-  auto sub_graph = std::make_unique<recipe_sub_graph>();
+  auto sub_graph = std::make_unique<recipe_graph>();
   (void)sub_graph->add_node(target_uri, target_definition);
   (void)sub_graph->add_node(input_uri, input_definition);
   REQUIRE(sub_graph->add_dependency(target_uri, "input", input_uri));
@@ -1281,7 +1287,7 @@ TEST_CASE("load_plan stores a validated closure", "[resource][model]") {
   REQUIRE(plan.load_order()[0] == target_uri);
 
   // An empty plan is valid: no nodes, no inputs, and nothing to evaluate.
-  load_plan empty_plan{ std::make_unique<recipe_sub_graph>(),
+  load_plan empty_plan{ std::make_unique<recipe_graph>(),
                         load_plan::uri_set{},
                         load_plan::uri_set{},
                         load_plan::input_map{},
@@ -1315,14 +1321,14 @@ TEST_CASE("load_plan rejects malformed plans", "[resource][model]") {
       make_asset_data<kind::texture>(create_kind::manual, 0, resource_model_test::texture_data_stub{ .width = 4 });
 
   const auto make_sub_graph = [&]() {
-    auto graph = std::make_unique<recipe_sub_graph>();
+    auto graph = std::make_unique<recipe_graph>();
     (void)graph->add_node(target_uri, target_definition);
     (void)graph->add_node(input_uri, input_definition);
     REQUIRE(graph->add_dependency(target_uri, "input", input_uri));
     return graph;
   };
 
-  CHECK_THROWS_AS(load_plan(std::unique_ptr<const recipe_sub_graph>{},
+  CHECK_THROWS_AS(load_plan(std::unique_ptr<const recipe_graph>{},
                             load_plan::uri_set{},
                             load_plan::uri_set{},
                             load_plan::input_map{},
@@ -1337,7 +1343,7 @@ TEST_CASE("load_plan rejects malformed plans", "[resource][model]") {
                   std::invalid_argument);
 
   {
-    auto graph = std::make_unique<recipe_sub_graph>();
+    auto graph = std::make_unique<recipe_graph>();
     (void)graph->add_node(target_uri);
     CHECK_THROWS_AS(load_plan(std::move(graph),
                               load_plan::uri_set{ target_uri },
@@ -1348,7 +1354,7 @@ TEST_CASE("load_plan rejects malformed plans", "[resource][model]") {
   }
 
   {
-    auto graph = std::make_unique<recipe_sub_graph>();
+    auto graph = std::make_unique<recipe_graph>();
     (void)graph->add_node(target_uri, target_definition);
     (void)graph->add_node(input_uri, input_definition);
     REQUIRE(graph->add_dependency(target_uri, "renamed", input_uri));
@@ -1420,7 +1426,7 @@ TEST_CASE("load_plan rejects malformed plans", "[resource][model]") {
                                                   std::vector<recipe_definition::dependency_type>{},
                                                   &resource_model_test::test_producer(),
                                                   recipe_desc::producer_type{ .id = "", .version = 1, .params = {} });
-    auto graph = std::make_unique<recipe_sub_graph>();
+    auto graph = std::make_unique<recipe_graph>();
     (void)graph->add_node(target_uri, empty_producer_definition);
     CHECK_THROWS_AS(load_plan(std::move(graph),
                               load_plan::uri_set{ target_uri },
@@ -1429,40 +1435,6 @@ TEST_CASE("load_plan rejects malformed plans", "[resource][model]") {
                               std::vector<uri>{ target_uri }),
                     std::invalid_argument);
   }
-}
-
-TEST_CASE("recipe_sub_graph exposes the same node-management API", "[resource][model]") {
-  recipe_sub_graph subgraph;
-  const uri a_uri = must_make_uri("@mesh/cyberverse-engine/subgraph_a");
-  const uri b_uri = must_make_uri("@texture/cyberverse-engine/subgraph_b");
-  const uri c_uri = must_make_uri("@texture/cyberverse-engine/subgraph_c");
-
-  REQUIRE(subgraph.size() == 0);
-  REQUIRE(subgraph.edge_count() == 0);
-
-  recipe_node& a = subgraph.add_node(a_uri);
-  recipe_node& b = subgraph.add_node(b_uri);
-  REQUIRE(&subgraph.add_node(a_uri) == &a);
-  REQUIRE(subgraph.size() == 2);
-  REQUIRE(subgraph.contains(a_uri));
-  REQUIRE(subgraph.find(b_uri) == &b);
-
-  REQUIRE(subgraph.add_dependency(a_uri, "b_input", b_uri));
-  REQUIRE(subgraph.edge_count() == 1);
-  REQUIRE(a.dependency("b_input") == &b);
-  REQUIRE(b.dependents().contains(&a));
-
-  // Invalid and missing-node edges are rejected through the shared base API.
-  REQUIRE_FALSE(subgraph.add_dependency(a_uri, "b_input", b_uri));
-  REQUIRE_FALSE(subgraph.add_dependency(a_uri, "self", a_uri));
-  REQUIRE_FALSE(subgraph.add_dependency(b_uri, "back", a_uri));
-  REQUIRE_FALSE(subgraph.add_dependency(a_uri, "missing", c_uri));
-  REQUIRE(subgraph.edge_count() == 1);
-  REQUIRE_FALSE(subgraph.contains(c_uri));
-
-  REQUIRE(subgraph.remove_dependency(a_uri, "b_input"));
-  REQUIRE(subgraph.edge_count() == 0);
-  REQUIRE_FALSE(a.dependency("b_input"));
 }
 
 TEST_CASE("manager acquire returns a demand lease and load handle", "[resource][model]") {
@@ -1703,28 +1675,28 @@ TEST_CASE("manager spawn_upsert_recipe reports prebuild errors through handles",
   const std::array<recipe_desc, 0> none{};
   const auto empty = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ none });
   REQUIRE(empty.is_attached());
-  REQUIRE(empty.done());
-  REQUIRE(empty.success());
+  REQUIRE(observed_terminal(empty));
+  REQUIRE(empty.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE(empty.value().has_value());
 
   recipe_desc invalid_uri = resource_model_test::make_recipe_desc("not-a-uri", kind::mesh);
   auto handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &invalid_uri, 1 });
   REQUIRE(handle.is_attached());
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
 
   recipe_desc wrong_kind = resource_model_test::make_recipe_desc(mesh_text, kind::texture);
   handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &wrong_kind, 1 });
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
 
   recipe_desc unknown_producer = resource_model_test::make_recipe_desc(mesh_text, kind::mesh, {}, "not.registered");
   handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &unknown_producer, 1 });
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::no_such_file_or_directory));
 
@@ -1745,8 +1717,8 @@ TEST_CASE("manager spawn_upsert_recipe reports prebuild errors through handles",
     manager rejecting_owner{ std::move(producers) };
     recipe_desc desc = resource_model_test::make_recipe_desc(mesh_text, kind::mesh);
     handle = rejecting_owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &desc, 1 });
-    REQUIRE(handle.done());
-    REQUIRE(handle.success());
+    REQUIRE(observed_terminal(handle));
+    REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
     REQUIRE_FALSE(handle.value().has_value());
     REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
   }
@@ -1771,16 +1743,16 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
   recipe_desc missing_dependency =
       resource_model_test::make_recipe_desc(mesh_text, kind::mesh, { { "input", missing_text } }, "mesh.decode");
   auto handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &missing_dependency, 1 });
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::no_such_file_or_directory));
 
   recipe_desc self_dependency =
       resource_model_test::make_recipe_desc(mesh_text, kind::mesh, { { "self", mesh_text } }, "mesh.decode");
   handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &self_dependency, 1 });
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
 
@@ -1790,8 +1762,8 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
       resource_model_test::make_recipe_desc(texture_text, kind::texture, { { "mesh", mesh_text } }, "texture.decode");
   const std::array<recipe_desc, 2> cycle{ first, second };
   handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ cycle });
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
 
@@ -1805,9 +1777,9 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
   const std::array<recipe_desc, 2> valid_batch{ mesh, texture };
   handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ valid_batch });
   REQUIRE(handle.is_attached());
-  handle.wait();
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(handle.wait());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE(handle.value().has_value());
   REQUIRE(owner.get(must_make_uri(texture_text)) != nullptr);
   REQUIRE(owner.get(must_make_uri(mesh_text)) != nullptr);
@@ -1819,9 +1791,9 @@ TEST_CASE("manager spawn_upsert_recipe delegates graph validation to coordinator
       "@mesh/cyberverse-engine/spawn_graph_dependent", kind::mesh, { { "mesh", mesh_text } }, "mesh.decode");
   handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &dependent, 1 });
   REQUIRE(handle.is_attached());
-  handle.wait();
-  REQUIRE(handle.done());
-  REQUIRE(handle.success());
+  REQUIRE(handle.wait());
+  REQUIRE(observed_terminal(handle));
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE(handle.value().has_value());
   REQUIRE(owner.get(must_make_uri("@mesh/cyberverse-engine/spawn_graph_dependent")) != nullptr);
   REQUIRE(owner.asset_generation() == initial_generation + 2);
@@ -1923,7 +1895,7 @@ TEST_CASE("load_plan builder derives claims and reports missing dependencies", "
   REQUIRE(derive_load_claims(**empty_plan).reads.empty());
 }
 
-TEST_CASE("recipe_graph_base builds dependency closures and merges candidates", "[resource][model]") {
+TEST_CASE("recipe_graph builds dependency closures and merges candidates", "[resource][model]") {
   auto make_definition = [](uri target) {
     return std::make_shared<const recipe_definition>(
         target,
@@ -1951,13 +1923,14 @@ TEST_CASE("recipe_graph_base builds dependency closures and merges candidates", 
   REQUIRE(graph.add_dependency(a, "b", b));
   REQUIRE(graph.add_dependency(b, "c", c));
 
-  const recipe_sub_graph closure = graph.build_sub_graph(std::array{ a, missing });
-  REQUIRE(closure.size() == 3);
-  REQUIRE(closure.contains(a));
-  REQUIRE(closure.contains(b));
-  REQUIRE(closure.contains(c));
-  REQUIRE_FALSE(closure.contains(d));
-  REQUIRE(closure.edge_count() == 2);
+  const auto closure = graph.build_sub_graph(std::array{ a, missing });
+  REQUIRE(closure != nullptr);
+  REQUIRE(closure->size() == 3);
+  REQUIRE(closure->contains(a));
+  REQUIRE(closure->contains(b));
+  REQUIRE(closure->contains(c));
+  REQUIRE_FALSE(closure->contains(d));
+  REQUIRE(closure->edge_count() == 2);
 
   // Merging a candidate replaces A's outgoing edge while preserving an
   // external dependent C -> A that is not part of the source graph.
@@ -1968,7 +1941,11 @@ TEST_CASE("recipe_graph_base builds dependency closures and merges candidates", 
   REQUIRE(merge_target.add_dependency(a, "b", b));
   REQUIRE(merge_target.add_dependency(c, "a", a));
 
-  recipe_sub_graph candidate;
+  // Merging a graph into itself is a no-op that keeps the graph intact.
+  REQUIRE(merge_target.merge_sub_graph(merge_target));
+  REQUIRE(merge_target.edge_count() == 2);
+
+  recipe_graph candidate;
   (void)candidate.add_node(a, make_definition(a));
   (void)candidate.add_node(d, make_definition(d));
   REQUIRE(candidate.add_dependency(a, "d", d));
@@ -1980,7 +1957,7 @@ TEST_CASE("recipe_graph_base builds dependency closures and merges candidates", 
   REQUIRE(merge_target.find(d) != nullptr);
 }
 
-TEST_CASE("recipe_graph_base rejects cyclic merges without changing the graph", "[resource][model]") {
+TEST_CASE("recipe_graph rejects cyclic merges without changing the graph", "[resource][model]") {
   auto make_definition = [](uri target) {
     return std::make_shared<const recipe_definition>(
         target,
@@ -2001,7 +1978,7 @@ TEST_CASE("recipe_graph_base rejects cyclic merges without changing the graph", 
   (void)target.add_node(b, make_definition(b));
   REQUIRE(target.add_dependency(a, "b", b));
 
-  recipe_sub_graph candidate;
+  recipe_graph candidate;
   // A is topology-only here, so it keeps the target's A -> B edge while B is a
   // real replacement and adds B -> A. The merged graph would be cyclic.
   (void)candidate.add_node(a);
@@ -2057,8 +2034,8 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
 
     recipe_desc desc = resource_model_test::make_recipe_desc(null_text, kind::mesh);
     auto handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &desc, 1 });
-    handle.wait();
-    REQUIRE(handle.success());
+    REQUIRE(handle.wait());
+    REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
     REQUIRE_FALSE(handle.value().has_value());
     REQUIRE(owner.get(must_make_uri(null_text)) == nullptr);
     REQUIRE(owner.asset_generation() == initial_generation);
@@ -2075,8 +2052,8 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
 
     recipe_desc desc = resource_model_test::make_recipe_desc(throw_text, kind::mesh);
     auto handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &desc, 1 });
-    handle.wait();
-    REQUIRE(handle.success());
+    REQUIRE(handle.wait());
+    REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
     REQUIRE_FALSE(handle.value().has_value());
     REQUIRE(owner.get(must_make_uri(throw_text)) == nullptr);
     REQUIRE(owner.asset_generation() == initial_generation);
@@ -2092,8 +2069,8 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
 
     recipe_desc desc = resource_model_test::make_recipe_desc("@mesh/cyberverse-engine/execute_wrong_kind", kind::mesh);
     auto handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &desc, 1 });
-    handle.wait();
-    REQUIRE(handle.success());
+    REQUIRE(handle.wait());
+    REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
     REQUIRE_FALSE(handle.value().has_value());
     REQUIRE(handle.value().error() == std::make_error_code(std::errc::invalid_argument));
     REQUIRE(owner.get(must_make_uri("@mesh/cyberverse-engine/execute_wrong_kind")) == nullptr);
@@ -2108,8 +2085,8 @@ TEST_CASE("manager load reports wave progress through the handle", "[resource][m
   recipe_desc desc = resource_model_test::make_recipe_desc("@mesh/cyberverse-engine/progress_target", kind::mesh);
   auto handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &desc, 1 });
   REQUIRE(handle.is_attached());
-  handle.wait();
-  REQUIRE(handle.success());
+  REQUIRE(handle.wait());
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE(handle.value().has_value());
   CHECK(handle.progress() == 1.0f);
 }
@@ -2134,7 +2111,7 @@ TEST_CASE("manager load cancellation leaves the graph and generation unchanged",
   }
   handle.cancel();
   REQUIRE(handle.wait_timeout(std::chrono::seconds(5)));
-  REQUIRE(handle.success());
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   CHECK(handle.value().error() == std::make_error_code(std::errc::operation_canceled));
   CHECK(owner.get(must_make_uri(text)) == nullptr);
@@ -2189,7 +2166,7 @@ TEST_CASE("manager defers a dependent request behind an active provider", "[reso
   auto dependent_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &dependent, 1 });
   // The provider is not committed yet, so the dependent must stay pending
   // instead of failing immediately.
-  CHECK_FALSE(dependent_handle.done());
+  CHECK_FALSE(observed_terminal(dependent_handle));
 
   gate_release->store(true);
   REQUIRE(provider_handle.wait_timeout(std::chrono::seconds(5)));
@@ -2214,7 +2191,6 @@ TEST_CASE("manager fails a deferred dependent after its provider is cancelled", 
   auto stop_observed = gate->stop_observed;
   producers["gate.decode"] = std::move(gate);
   auto recorder = std::make_unique<resource_model_test::recording_producer>();
-  auto* recorder_observer = recorder.get();
   producers["record.decode"] = std::move(recorder);
 
   manager owner{ std::move(producers) };
@@ -2229,7 +2205,7 @@ TEST_CASE("manager fails a deferred dependent after its provider is cancelled", 
   auto provider_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &provider, 1 });
   REQUIRE(resource_model_test::wait_for_flag(gate_started));
   auto dependent_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &dependent, 1 });
-  CHECK_FALSE(dependent_handle.done());
+  CHECK_FALSE(observed_terminal(dependent_handle));
 
   provider_handle.cancel();
   REQUIRE(provider_handle.wait_timeout(std::chrono::seconds(5)));
@@ -2262,7 +2238,7 @@ TEST_CASE("manager defers a conflicting same-target request and retries it", "[r
   auto first_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &first, 1 });
   REQUIRE(resource_model_test::wait_for_flag(gate_started));
   auto second_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &second, 1 });
-  CHECK_FALSE(second_handle.done());
+  CHECK_FALSE(observed_terminal(second_handle));
 
   gate_release->store(true);
   REQUIRE(first_handle.wait_timeout(std::chrono::seconds(5)));
@@ -2324,7 +2300,7 @@ TEST_CASE("manager discards successful earlier waves when a later wave fails", "
   auto handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ batch });
   REQUIRE(handle.is_attached());
   REQUIRE(handle.wait_timeout(std::chrono::seconds(5)));
-  REQUIRE(handle.success());
+  REQUIRE(handle.status() == cyberverse::runtime::execution::handle_status::success);
   REQUIRE_FALSE(handle.value().has_value());
   CHECK(owner.get(must_make_uri(upstream_text)) == nullptr);
   CHECK(owner.get(must_make_uri(failing_text)) == nullptr);
@@ -2355,7 +2331,7 @@ TEST_CASE("manager destruction cancels active jobs and pending dependents", "[re
     provider_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &provider, 1 });
     REQUIRE(resource_model_test::wait_for_flag(gate_started));
     dependent_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &dependent, 1 });
-    CHECK_FALSE(dependent_handle.done());
+    CHECK_FALSE(observed_terminal(dependent_handle));
   }
 
   REQUIRE(provider_handle.wait_timeout(std::chrono::seconds(5)));
@@ -2365,4 +2341,49 @@ TEST_CASE("manager destruction cancels active jobs and pending dependents", "[re
   CHECK(provider_handle.value().error() == std::make_error_code(std::errc::operation_canceled));
   CHECK(dependent_handle.value().error() == std::make_error_code(std::errc::operation_canceled));
   CHECK(stop_observed->load());
+}
+
+TEST_CASE("manager skips dispatching a cancelled deferred request", "[resource][model]") {
+  auto producers = resource_model_test::make_producer_map();
+
+  auto gate = std::make_unique<resource_model_test::gated_producer>();
+  auto gate_started = gate->started;
+  auto gate_release = gate->release;
+  auto* gate_observer = gate.get();
+  producers["gate.decode"] = std::move(gate);
+
+  // The dependent producer records calls; it must never be dispatched because
+  // the request is cancelled while it is deferred.
+  auto dependent = std::make_unique<resource_model_test::gated_producer>();
+  auto* dependent_observer = dependent.get();
+  producers["dependent.decode"] = std::move(dependent);
+
+  manager owner{ std::move(producers) };
+  resource_model_test::ensure_default_scheduler();
+
+  const std::string provider_text = "@mesh/cyberverse-engine/cancel_deferred_provider";
+  const std::string dependent_text = "@mesh/cyberverse-engine/cancel_deferred_dependent";
+  recipe_desc provider = resource_model_test::make_recipe_desc(provider_text, kind::mesh, {}, "gate.decode");
+  recipe_desc dependent_desc = resource_model_test::make_recipe_desc(
+      dependent_text, kind::mesh, { { "provider", provider_text } }, "dependent.decode");
+
+  auto provider_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &provider, 1 });
+  REQUIRE(resource_model_test::wait_for_flag(gate_started));
+
+  auto dependent_handle = owner.spawn_upsert_recipe(std::span<const recipe_desc>{ &dependent_desc, 1 });
+  REQUIRE(dependent_handle.is_attached());
+  // The provider is still active, so the dependent cannot be admitted yet.
+  CHECK_FALSE(observed_terminal(dependent_handle));
+
+  dependent_handle.cancel();
+
+  gate_release->store(true);
+  REQUIRE(provider_handle.wait());
+  REQUIRE(dependent_handle.wait());
+
+  REQUIRE(dependent_handle.status() == cyberverse::runtime::execution::handle_status::success);
+  REQUIRE_FALSE(dependent_handle.value().has_value());
+  CHECK(dependent_handle.value().error() == std::make_error_code(std::errc::operation_canceled));
+  CHECK(dependent_observer->calls.load() == 0);
+  CHECK(gate_observer->calls.load() == 1);
 }

@@ -24,7 +24,7 @@ namespace resource {
 namespace detail {
 
 class recipe_definition;
-class recipe_graph_base;
+class recipe_graph;
 
 /**
  * @brief One URI-keyed recipe node owned by a recipe graph.
@@ -142,7 +142,7 @@ public:
   [[nodiscard]] std::shared_ptr<const recipe_definition> definition() const noexcept { return definition_; }
 
 private:
-  friend class recipe_graph_base;
+  friend class recipe_graph;
 
   /**
    * @brief Create a node for @p target.

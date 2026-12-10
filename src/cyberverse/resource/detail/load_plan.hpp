@@ -17,7 +17,7 @@
 #include <vector>
 
 #include "cyberverse/resource/asset_data.hpp"
-#include "cyberverse/resource/detail/recipe_sub_graph.hpp"
+#include "cyberverse/resource/detail/recipe_graph.hpp"
 #include "cyberverse/resource/uri.hpp"
 
 namespace cyberverse {
@@ -27,7 +27,7 @@ namespace detail {
 /**
  * @brief Immutable executable snapshot for one recipe loading operation.
  *
- * A plan owns a complete dependency-closed `recipe_sub_graph` snapshot and the
+ * A plan owns a complete dependency-closed `recipe_graph` snapshot and the
  * values already materialized for its read-only inputs. It is built for an
  * update or forced-reload operation, then consumed without consulting the live
  * graph or the manager: the subgraph carries definitions for every node in
@@ -92,7 +92,7 @@ public:
    * @throw std::invalid_argument When the plan is incomplete or inconsistent
    * @throw std::bad_alloc When allocating the plan's containers fails
    */
-  load_plan(std::unique_ptr<const recipe_sub_graph> sub_graph,
+  load_plan(std::unique_ptr<const recipe_graph> sub_graph,
             uri_set dirty_nodes,
             uri_set load_nodes,
             input_map materialized_inputs,
@@ -109,7 +109,7 @@ public:
    *
    * @return Immutable subgraph reference; valid for the plan's lifetime
    */
-  [[nodiscard]] const recipe_sub_graph& sub_graph() const noexcept { return *sub_graph_; }
+  [[nodiscard]] const recipe_graph& sub_graph() const noexcept { return *sub_graph_; }
 
   /**
    * @brief Nodes that must be evaluated by this operation.
@@ -141,7 +141,7 @@ public:
 
 private:
   /** @brief Owned dependency-closed snapshot. */
-  std::unique_ptr<const recipe_sub_graph> sub_graph_;
+  std::unique_ptr<const recipe_graph> sub_graph_;
 
   /** @brief Nodes that need evaluation. */
   uri_set dirty_nodes_;

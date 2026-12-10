@@ -21,6 +21,7 @@
 #include "cyberverse/resource/detail/load_job.hpp"
 #include "cyberverse/resource/detail/load_plan.hpp"
 #include "cyberverse/resource/uri.hpp"
+#include "cyberverse/runtime/execution/task_scope.hpp"
 
 namespace cyberverse {
 namespace runtime {
@@ -105,19 +106,19 @@ struct load_execution_context {
  * - first producer failure stops the remaining nodes of the wave, waits for
  *   them to finish, and returns that error; later waves never start;
  * - cancellation before a wave returns `operation_canceled`;
- * - an unavailable scheduler (not initialized) returns `not_initialized`;
  * - the task never commits, publishes, or advances a generation.
  *
  * `results.values` is empty on failure and on an empty plan. Slots are indexed
  * by `load_order()`, so the produced map order is deterministic.
  *
  * @param plan Immutable plan snapshot; null returns `invalid_argument`.
- * @param scheduler Initialized scheduler that runs the wave nodes.
+ * @param scheduler Pool scheduler that runs the wave nodes; the caller must
+ *                  ensure it is still valid (a live task_scope or scheduler).
  * @param context Cancellation token and optional progress reporter.
  * @return Task completing with produced values or the failure error.
  */
 [[nodiscard]] stdexec::task<load_result> async_evaluate_plan(std::shared_ptr<const load_plan> plan,
-                                                             runtime::execution::scheduler& scheduler,
+                                                             runtime::execution::pool_scheduler scheduler,
                                                              load_execution_context context);
 
 } // namespace detail

@@ -1,20 +1,21 @@
 /**
- * @file recipe_node.cpp
+ * @file recipe_graph.cpp
  * @author simon2077s (simon2077s@gmail.com)
- * @brief Implementation of recipe definitions, graph maintenance, and load plans
- * @version 0.5
- * @date 2026-12-08
+ * @brief Implementation of the internal recipe graph
+ * @version 0.1
+ * @date 2026-12-10
  *
  * @copyright Copyright (c) 2026
  *
  */
-#include "cyberverse/resource/detail/recipe_graph_base.hpp"
+#include "cyberverse/resource/detail/recipe_graph.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <deque>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,162 +24,13 @@
 #include <utility>
 #include <vector>
 
-#include "cyberverse/resource/detail/load_plan.hpp"
 #include "cyberverse/resource/detail/recipe_definition.hpp"
 
 namespace cyberverse {
 namespace resource {
 namespace detail {
 
-recipe_definition::recipe_definition(resource::uri target,
-                                     resource::kind kind,
-                                     recipe_role role,
-                                     std::vector<dependency_type> dependencies,
-                                     producer_base* producer,
-                                     recipe_desc::producer_type producer_desc)
-    : target_(target)
-    , kind_(kind)
-    , role_(role)
-    , dependencies_(std::move(dependencies))
-    , producer_(producer)
-    , producer_desc_(std::move(producer_desc)) {
-  assert(target_.is_valid());
-  if (producer_ == nullptr) {
-    throw std::invalid_argument("recipe_definition: producer is null");
-  }
-  if (!is_valid(kind_) || kind_ != target_.kind()) {
-    throw std::invalid_argument("recipe_definition: kind does not match the target URI");
-  }
-
-  std::unordered_set<std::string> names;
-  std::unordered_set<resource::uri> uris;
-  names.reserve(dependencies_.size());
-  uris.reserve(dependencies_.size());
-  for (const dependency_type& dependency : dependencies_) {
-    assert(dependency.uri.is_valid());
-    assert(dependency.uri != target_);
-    if (dependency.name.empty()) {
-      throw std::invalid_argument("recipe_definition: dependency name is empty");
-    }
-    if (!names.insert(dependency.name).second) {
-      throw std::invalid_argument("recipe_definition: duplicate dependency name");
-    }
-    if (!uris.insert(dependency.uri).second) {
-      throw std::invalid_argument("recipe_definition: duplicate dependency URI");
-    }
-  }
-
-  std::sort(dependencies_.begin(), dependencies_.end(), [](const dependency_type& lhs, const dependency_type& rhs) {
-    return lhs.uri.text() < rhs.uri.text();
-  });
-}
-
-load_plan::load_plan(std::unique_ptr<const recipe_sub_graph> sub_graph,
-                     uri_set dirty_nodes,
-                     uri_set load_nodes,
-                     input_map materialized_inputs,
-                     std::vector<uri> load_order)
-    : sub_graph_(std::move(sub_graph))
-    , dirty_nodes_(std::move(dirty_nodes))
-    , load_nodes_(std::move(load_nodes))
-    , materialized_inputs_(std::move(materialized_inputs))
-    , load_order_(std::move(load_order)) {
-  if (!sub_graph_) {
-    throw std::invalid_argument("load_plan requires a subgraph");
-  }
-
-  for (uri target : dirty_nodes_) {
-    if (!load_nodes_.contains(target)) {
-      throw std::invalid_argument("load_plan: dirty node is not a load node");
-    }
-  }
-  for (uri target : load_nodes_) {
-    if (sub_graph_->find(target) == nullptr) {
-      throw std::invalid_argument("load_plan: load node is missing from the subgraph");
-    }
-  }
-
-  if (load_order_.size() != load_nodes_.size()) {
-    throw std::invalid_argument("load_plan: load order size does not match load nodes");
-  }
-  std::unordered_map<uri, std::size_t> positions;
-  positions.reserve(load_order_.size());
-  for (std::size_t index = 0; index < load_order_.size(); ++index) {
-    const uri target = load_order_[index];
-    if (!load_nodes_.contains(target) || !positions.emplace(target, index).second) {
-      throw std::invalid_argument("load_plan: load order does not match load nodes");
-    }
-  }
-
-  for (const auto& [target, value] : materialized_inputs_) {
-    if (!value) {
-      throw std::invalid_argument("load_plan: materialized input is null");
-    }
-    if (sub_graph_->find(target) == nullptr || load_nodes_.contains(target)) {
-      throw std::invalid_argument("load_plan: materialized input is not a read-only subgraph node");
-    }
-  }
-
-  // Commit applies the whole subgraph, so every node must carry complete
-  // content. A read-only closure node cannot have a null definition.
-  sub_graph_->for_each_node([&](const recipe_node& node) {
-    const std::shared_ptr<const recipe_definition> definition = node.definition();
-    if (!definition) {
-      throw std::invalid_argument("load_plan: subgraph node has no definition");
-    }
-    if (definition->uri() != node.uri() || definition->kind() != node.uri().kind() ||
-        definition->producer() == nullptr || definition->producer_desc().id.empty()) {
-      throw std::invalid_argument("load_plan: subgraph node has an invalid definition");
-    }
-    if (definition->dependencies().size() != node.dependencies().size()) {
-      throw std::invalid_argument("load_plan: definition dependencies do not match node adjacency");
-    }
-
-    for (const recipe_definition::dependency_type& dependency : definition->dependencies()) {
-      const auto adjacency = node.dependencies().find(dependency.name);
-      if (adjacency == node.dependencies().end() || adjacency->second == nullptr ||
-          adjacency->second->uri() != dependency.uri) {
-        throw std::invalid_argument("load_plan: definition dependencies do not match node adjacency");
-      }
-    }
-
-    for (const auto& [name, dependency_node] : node.dependencies()) {
-      if (dependency_node == nullptr || sub_graph_->find(dependency_node->uri()) != dependency_node) {
-        throw std::invalid_argument("load_plan: dependency is not part of the subgraph");
-      }
-      const bool found = std::any_of(definition->dependencies().begin(),
-                                     definition->dependencies().end(),
-                                     [&](const recipe_definition::dependency_type& dependency) {
-                                       return dependency.name == name && dependency.uri == dependency_node->uri();
-                                     });
-      if (!found) {
-        throw std::invalid_argument("load_plan: definition dependencies do not match node adjacency");
-      }
-    }
-  });
-
-  for (uri target : load_order_) {
-    const recipe_node* node = sub_graph_->find(target);
-    assert(node != nullptr);
-    const std::size_t position = positions.at(target);
-    for (const auto& [name, dependency_node] : node->dependencies()) {
-      (void)name;
-      if (load_nodes_.contains(dependency_node->uri())) {
-        const auto dependency_position = positions.find(dependency_node->uri());
-        if (dependency_position == positions.end() || dependency_position->second >= position) {
-          throw std::invalid_argument("load_plan: load order is not dependency-first");
-        }
-      } else {
-        const auto input = materialized_inputs_.find(dependency_node->uri());
-        if (input == materialized_inputs_.end() || !input->second) {
-          throw std::invalid_argument("load_plan: missing materialized input");
-        }
-      }
-    }
-  }
-}
-
-recipe_node& recipe_graph_base::add_node(uri target, std::shared_ptr<const recipe_definition> definition) {
+recipe_node& recipe_graph::add_node(uri target, std::shared_ptr<const recipe_definition> definition) {
   assert(target.is_valid());
   assert(definition != nullptr);
   assert(definition->uri() == target);
@@ -194,7 +46,7 @@ recipe_node& recipe_graph_base::add_node(uri target, std::shared_ptr<const recip
   return *node->second;
 }
 
-bool recipe_graph_base::creates_cycle(const recipe_node& dependent, const recipe_node& dependency) const {
+bool recipe_graph::creates_cycle(const recipe_node& dependent, const recipe_node& dependency) const {
   std::unordered_set<const recipe_node*> visited;
   std::vector<const recipe_node*> pending;
 
@@ -216,7 +68,7 @@ bool recipe_graph_base::creates_cycle(const recipe_node& dependent, const recipe
   return false;
 }
 
-bool recipe_graph_base::add_dependency(uri dependent, std::string name, uri dependency) {
+bool recipe_graph::add_dependency(uri dependent, std::string name, uri dependency) {
   assert(dependent.is_valid());
   assert(dependency.is_valid());
 
@@ -271,7 +123,7 @@ bool recipe_graph_base::add_dependency(uri dependent, std::string name, uri depe
   return true;
 }
 
-bool recipe_graph_base::remove_dependency(uri dependent, std::string_view name) {
+bool recipe_graph::remove_dependency(uri dependent, std::string_view name) {
   assert(dependent.is_valid());
 
   recipe_node* dependent_node = find(dependent);
@@ -294,7 +146,7 @@ bool recipe_graph_base::remove_dependency(uri dependent, std::string_view name) 
   return true;
 }
 
-bool recipe_graph_base::remove_dependency(uri dependent, uri dependency) {
+bool recipe_graph::remove_dependency(uri dependent, uri dependency) {
   assert(dependent.is_valid());
   assert(dependency.is_valid());
 
@@ -321,7 +173,7 @@ bool recipe_graph_base::remove_dependency(uri dependent, uri dependency) {
   return true;
 }
 
-recipe_sub_graph recipe_graph_base::build_sub_graph(std::span<const uri> roots) const {
+std::unique_ptr<recipe_graph> recipe_graph::build_sub_graph(std::span<const uri> roots) const {
   std::unordered_set<const recipe_node*> visited;
   std::vector<const recipe_node*> pending;
   std::vector<const recipe_node*> closure;
@@ -347,25 +199,25 @@ recipe_sub_graph recipe_graph_base::build_sub_graph(std::span<const uri> roots) 
     }
   }
 
-  recipe_sub_graph result;
+  auto result = std::make_unique<recipe_graph>();
   for (const recipe_node* node : closure) {
     if (node->definition()) {
-      (void)result.add_node(node->uri(), node->definition());
+      (void)result->add_node(node->uri(), node->definition());
     } else {
-      (void)result.add_node(node->uri());
+      (void)result->add_node(node->uri());
     }
   }
   for (const recipe_node* node : closure) {
     for (const auto& [name, dependency] : node->dependencies()) {
-      if (!result.add_dependency(node->uri(), name, dependency->uri())) {
-        throw std::logic_error("recipe_graph_base: dependency closure edge was rejected");
+      if (!result->add_dependency(node->uri(), name, dependency->uri())) {
+        throw std::logic_error("recipe_graph: dependency closure edge was rejected");
       }
     }
   }
   return result;
 }
 
-bool recipe_graph_base::merge_sub_graph(const recipe_sub_graph& other) {
+bool recipe_graph::merge_sub_graph(const recipe_graph& other) {
   if (this == &other) {
     return true;
   }
@@ -500,7 +352,7 @@ bool recipe_graph_base::merge_sub_graph(const recipe_sub_graph& other) {
   for (const recipe_node* node : source_nodes) {
     for (const auto& [name, dependency] : node->dependencies()) {
       if (!add_dependency(node->uri(), name, dependency->uri())) {
-        throw std::logic_error("recipe_graph_base: prevalidated merge edge was rejected");
+        throw std::logic_error("recipe_graph: prevalidated merge edge was rejected");
       }
     }
   }

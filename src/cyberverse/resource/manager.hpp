@@ -88,36 +88,35 @@ class load_coordinator;
  *   `asset_count()`, and `asset_use_count()` take the state shared lock.
  * - `acquire()` uses the shared fast path above and takes the unique lock only
  *   to create missing slots.
- * - The future publish and reaping paths take the unique lock. They replace a
- *   slot's `data_` and increment the slot set's generation inside that lock,
- *   so a reader that copies a value under the shared lock sees a consistent
- *   graph/data pair.
+ * - The commit path takes the unique lock: it replaces slot data and advances
+ *   the slot set's generation inside that lock, so a reader that copies a value
+ *   under the shared lock sees a consistent graph/data pair. The future reaping
+ *   pass will use the same lock.
  * - `asset_generation()` is a lock-free atomic load from the slot set.
  *
  * Versions and reaping: the slot set's generation is the epoch of the
- * manager's published asset-data table. A future publication pass increments it
- * under the unique lock and stores the new `asset_data` in the slot. Values do
- * not carry a generation themselves: `compute_updates` detects a change by
- * comparing `std::shared_ptr<asset_data>` identity, so republishing a URI
- * always produces a new pointer. A slot with demand count zero is not reaped by
- * a lease destructor (that would race with readers); the future update pass
- * releases the data and erases the map entry under the unique lock. That pass
- * is not implemented in this stage, so releasing a lease currently leaves the
- * slot in the map.
+ * manager's published asset-data table. A successful coordinator commit
+ * increments it under the unique lock and stores the new `asset_data` in the
+ * slot. Values do not carry a generation themselves: `compute_updates` detects
+ * a change by comparing `std::shared_ptr<asset_data>` identity, so republishing
+ * a URI always produces a new pointer. A slot with demand count zero is not
+ * reaped by a lease destructor (that would race with readers); the future
+ * reaping pass releases the data and erases the map entry under the unique
+ * lock. That pass is not implemented in this stage, so releasing a lease
+ * currently leaves the slot in the map.
  *
  * Stage boundary: acquire, `get`, `compute_updates`, `asset_contains`,
  * `asset_generation`, `asset_count`, and `asset_use_count` are implemented as
- * in-memory
- * reads/bookkeeping. Loading, recipe evaluation, asset-data publication
- * (including generation bumps), and reaping are not implemented; acquire
+ * in-memory reads/bookkeeping. Asset-data publication, including generation
+ * bumps, is implemented through the coordinator commit; the acquire-driven
+ * loading, recipe evaluation, and reaping are not implemented, so acquire
  * returns an unattached load observer instead of starting a real task.
  *
  * Recipe storage: the private manager state owns the committed
  * `detail::recipe_graph`. `spawn_upsert_recipe()` converts public `recipe_desc`
  * values into internal definitions and submits a request to the manager-owned
- * load coordinator. Graph validation, cycle detection, and commit are
- * coordinator responsibilities; recipe query APIs and the stdexec execution
- * path remain future work.
+ * load coordinator. Graph validation, cycle detection, execution, and commit
+ * are coordinator responsibilities; recipe query/edit APIs remain future work.
  *
  * Lifecycle: `asset_set` and every acquire call require a live manager. A lease
  * shares ownership of its slots through `detail::asset_slot`'s `shared_ptr`, so
@@ -424,8 +423,7 @@ private:
    *
    * Resolves the target URI and kind, all dependency URIs, and the producer
    * implementation; validates the producer contract; then constructs the
-   * immutable definition. The returned error has index 0 and is assigned the
-   * caller's input index. Exceptions from definition construction and producer
+   * immutable definition. Exceptions from definition construction and producer
    * validation are not caught here.
    *
    * @param description Public recipe description

@@ -34,7 +34,7 @@
 #include "cyberverse/resource/detail/load_plan.hpp"
 #include "cyberverse/resource/detail/producer_registry.hpp"
 #include "cyberverse/resource/detail/recipe_definition.hpp"
-#include "cyberverse/resource/detail/recipe_sub_graph.hpp"
+#include "cyberverse/runtime/execution/error.hpp"
 #include "cyberverse/runtime/execution/scheduler.hpp"
 
 namespace load_executor_test {
@@ -83,10 +83,12 @@ using cyberverse::resource::detail::load_execution_context;
 using cyberverse::resource::detail::load_plan;
 using cyberverse::resource::detail::load_result;
 using cyberverse::resource::detail::recipe_definition;
-using cyberverse::resource::detail::recipe_sub_graph;
+using cyberverse::resource::detail::recipe_graph;
+using cyberverse::runtime::execution::pool_scheduler;
 using cyberverse::runtime::execution::scheduler;
 using cyberverse::runtime::execution::scheduler_errc;
 using cyberverse::runtime::execution::scheduler_init_options;
+using cyberverse::runtime::execution::task_scope;
 
 /** @brief Retry/scheduling helper shared by the spinning test producers. */
 [[nodiscard]] bool past_deadline(const std::chrono::steady_clock::time_point& deadline) {
@@ -229,7 +231,7 @@ make_definition(uri target, std::vector<recipe_definition::dependency_type> depe
 make_plan(std::vector<std::shared_ptr<const recipe_definition>> definitions,
           std::vector<uri> load_order,
           load_plan::input_map materialized_inputs = {}) {
-  auto sub_graph = std::make_unique<recipe_sub_graph>();
+  auto sub_graph = std::make_unique<recipe_graph>();
   for (const auto& definition : definitions) {
     (void)sub_graph->add_node(definition->uri(), definition);
   }
@@ -250,7 +252,7 @@ make_plan(std::vector<std::shared_ptr<const recipe_definition>> definitions,
 
 /** @brief Run a plan to completion on the calling thread. */
 [[nodiscard]] load_result
-run_plan(const std::shared_ptr<const load_plan>& plan, scheduler& sched, load_execution_context context = {}) {
+run_plan(const std::shared_ptr<const load_plan>& plan, pool_scheduler sched, load_execution_context context = {}) {
   auto [result] = stdexec::sync_wait(async_evaluate_plan(plan, sched, std::move(context))).value();
   return std::move(result);
 }
@@ -342,6 +344,8 @@ TEST_CASE("async_evaluate_plan produces every load value in order", "[resource][
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
 
   float progress = 0.0f;
   load_execution_context context;
@@ -349,7 +353,7 @@ TEST_CASE("async_evaluate_plan produces every load value in order", "[resource][
     progress = value;
   };
 
-  const load_result result = run_plan(plan, sched, std::move(context));
+  const load_result result = run_plan(plan, sched_scope->scheduler().value(), std::move(context));
   REQUIRE_FALSE(result.error);
   REQUIRE(result.values.size() == 4);
   for (uri target : { root, left, right, sink }) {
@@ -371,8 +375,10 @@ TEST_CASE("async_evaluate_plan runs independent nodes concurrently", "[resource]
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 2 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
 
-  const load_result result = run_plan(plan, sched);
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
   REQUIRE_FALSE(result.error);
   CHECK(result.values.size() == 2);
   CHECK(producer.arrived.load() == 2);
@@ -396,8 +402,10 @@ TEST_CASE("async_evaluate_plan stops siblings and skips later waves on failure",
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 2 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
 
-  const load_result result = run_plan(plan, sched);
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
   CHECK(result.error == std::make_error_code(std::errc::io_error));
   CHECK(result.values.empty());
   // The sibling observed cooperative cancellation and the dependent wave never
@@ -413,32 +421,26 @@ TEST_CASE("async_evaluate_plan does not start nodes for an already cancelled job
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
 
   stdexec::inplace_stop_source source;
   REQUIRE(source.request_stop());
 
   load_execution_context context;
   context.stop = source.get_token();
-  const load_result result = run_plan(plan, sched, std::move(context));
+  const load_result result = run_plan(plan, sched_scope->scheduler().value(), std::move(context));
 
   CHECK(result.error == std::make_error_code(std::errc::operation_canceled));
   CHECK(producer.calls.load() == 0);
 }
 
-TEST_CASE("async_evaluate_plan reports an uninitialized scheduler", "[resource][executor]") {
-  executor_producer producer;
-  const uri target = must_make_uri("@material/cyberverse-engine/exec_no_scheduler");
-  const auto plan = make_plan({ make_definition(target, {}, &producer) }, { target });
-
-  scheduler sched;
-  const load_result result = run_plan(plan, sched);
-  CHECK(result.error == cyberverse::runtime::execution::make_error_code(scheduler_errc::not_initialized));
-  CHECK(producer.calls.load() == 0);
-}
-
 TEST_CASE("async_evaluate_plan rejects a null plan", "[resource][executor]") {
   scheduler sched;
-  const load_result result = run_plan(nullptr, sched);
+  REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(nullptr, sched_scope->scheduler().value());
   CHECK(result.error == std::make_error_code(std::errc::invalid_argument));
 }
 
@@ -450,7 +452,9 @@ TEST_CASE("async_evaluate_plan maps a null producer result to io_error", "[resou
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
-  const load_result result = run_plan(plan, sched);
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
 
   CHECK(result.error == std::make_error_code(std::errc::io_error));
   CHECK(result.values.empty());
@@ -464,6 +468,8 @@ TEST_CASE("async_evaluate_plan observes cancellation while a wave is running", "
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
 
   stdexec::inplace_stop_source source;
   load_execution_context context;
@@ -471,7 +477,7 @@ TEST_CASE("async_evaluate_plan observes cancellation while a wave is running", "
 
   load_result result;
   std::thread runner([&] {
-    result = run_plan(plan, sched, std::move(context));
+    result = run_plan(plan, sched_scope->scheduler().value(), std::move(context));
   });
 
   while (!producer.started.load()) {
@@ -495,7 +501,9 @@ TEST_CASE("async_evaluate_plan passes dependency values by input name", "[resour
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 2 }));
-  const load_result result = run_plan(plan, sched);
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
   REQUIRE_FALSE(result.error);
   const auto root_value = result.values.at(root);
   REQUIRE(root_value != nullptr);
@@ -519,7 +527,9 @@ TEST_CASE("async_evaluate_plan passes pinned materialized inputs", "[resource][e
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
-  const load_result result = run_plan(plan, sched);
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
   REQUIRE_FALSE(result.error);
   REQUIRE(result.values.size() == 1);
   std::lock_guard lock(producer.input_mutex);
@@ -540,13 +550,15 @@ TEST_CASE("async_evaluate_plan reports monotonically increasing wave progress", 
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
   std::vector<float> progress;
   load_execution_context context;
   context.on_progress = [&progress](float value) {
     progress.push_back(value);
   };
 
-  const load_result result = run_plan(plan, sched, std::move(context));
+  const load_result result = run_plan(plan, sched_scope->scheduler().value(), std::move(context));
   REQUIRE_FALSE(result.error);
   REQUIRE(progress.size() == 3);
   CHECK(progress[0] > 0.0f);
@@ -559,7 +571,8 @@ TEST_CASE("async_evaluate_plan reports monotonically increasing wave progress", 
   empty_context.on_progress = [&empty_progress](float value) {
     empty_progress.push_back(value);
   };
-  const load_result empty_result = run_plan(make_plan({}, {}), sched, std::move(empty_context));
+  const load_result empty_result =
+      run_plan(make_plan({}, {}), sched_scope->scheduler().value(), std::move(empty_context));
   REQUIRE_FALSE(empty_result.error);
   CHECK(empty_result.values.empty());
   CHECK(empty_progress == std::vector<float>{ 1.0f });
@@ -577,7 +590,9 @@ TEST_CASE("async_evaluate_plan discards a successful wave when a later wave fail
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
-  const load_result result = run_plan(plan, sched);
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
   CHECK(result.error == std::make_error_code(std::errc::io_error));
   CHECK(result.values.empty());
   CHECK(upstream.calls.load() == 1);
@@ -596,13 +611,15 @@ TEST_CASE("async_evaluate_plan cancels between waves", "[resource][executor]") {
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
   stdexec::inplace_stop_source source;
   load_execution_context context;
   context.stop = source.get_token();
 
   load_result result;
   std::thread runner([&] {
-    result = run_plan(plan, sched, std::move(context));
+    result = run_plan(plan, sched_scope->scheduler().value(), std::move(context));
   });
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (!blocking.started.load() && std::chrono::steady_clock::now() < deadline) {
@@ -625,7 +642,9 @@ TEST_CASE("async_evaluate_plan rejects a producer output of the wrong kind", "[r
 
   scheduler sched;
   REQUIRE_FALSE(sched.init(scheduler_init_options{ .thread_count = 1 }));
-  const load_result result = run_plan(plan, sched);
+  auto sched_scope = sched.make_scope();
+  REQUIRE(sched_scope.has_value());
+  const load_result result = run_plan(plan, sched_scope->scheduler().value());
   CHECK(result.error == std::make_error_code(std::errc::invalid_argument));
   CHECK(result.values.empty());
 }

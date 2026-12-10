@@ -73,7 +73,7 @@ using candidate_map = std::unordered_map<uri, candidate_node>;
 // An update with no definitions is a valid no-op plan. Keeping it explicit
 // avoids special-casing empty requests in the coordinator's admission path.
 [[nodiscard]] std::expected<std::shared_ptr<const load_plan>, load_plan_error> make_empty_plan() {
-  auto sub_graph = std::make_unique<recipe_sub_graph>();
+  auto sub_graph = std::make_unique<recipe_graph>();
   try {
     return std::make_shared<const load_plan>(
         std::move(sub_graph), load_plan::uri_set{}, load_plan::uri_set{}, load_plan::input_map{}, std::vector<uri>{});
@@ -319,7 +319,7 @@ build_load_plan(const recipe_graph& graph, const load_request& request, publishe
   // Build the dependency-closed candidate subgraph. Adding all nodes before
   // any edge means insertion never depends on unordered_set iteration order;
   // add_dependency can then resolve every endpoint directly.
-  auto sub_graph = std::make_unique<recipe_sub_graph>();
+  auto sub_graph = std::make_unique<recipe_graph>();
   for (uri target : closure) {
     (void)sub_graph->add_node(target, candidate.at(target).definition);
   }

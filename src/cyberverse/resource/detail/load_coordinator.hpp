@@ -2,7 +2,7 @@
  * @file load_coordinator.hpp
  * @author simon2077s (simon2077s@gmail.com)
  * @brief Internal recipe-load scheduling and commit coordinator
- * @version 0.2
+ * @version 0.3
  * @date 2026-12-09
  *
  * @copyright Copyright (c) 2026
@@ -16,6 +16,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <unordered_map>
 
@@ -23,9 +24,9 @@
 
 #include "cyberverse/resource/detail/load_job.hpp"
 #include "cyberverse/resource/detail/load_request.hpp"
-#include "cyberverse/resource/detail/producer_registry.hpp"
 #include "cyberverse/resource/manager.hpp"
 #include "cyberverse/runtime/execution/handle.hpp"
+#include "cyberverse/runtime/execution/task_scope.hpp"
 
 namespace cyberverse {
 namespace resource {
@@ -45,11 +46,16 @@ namespace detail {
  *   non-conflicting request;
  * - a request whose dependency may be supplied by an active/pending request is
  *   deferred and retried after a commit;
+ * - every admitted request becomes one `detail::load_job` in the active
+ *   registry; the job owns the plan, claims, result, and completion state, and
+ *   `on_job_finished()` commits from that job instead of from loose fields;
  * - an admitted request is evaluated by `detail::async_evaluate_plan`, which
  *   runs the plan as concurrent dependency waves on `default_scheduler()`;
- * - the job task is spawned into a coordinator-owned counting scope, so the
- *   coordinator owns and joins every submitted job instead of relying on the
- *   global scheduler's lifetime;
+ * - the job task is spawned into a coordinator-owned
+ *   `runtime::execution::task_scope` (created lazily on the first admitted job
+ *   because a manager may be constructed before the global scheduler is
+ *   initialized), so the coordinator owns and joins every submitted job instead
+ *   of relying on the global scheduler's lifetime;
  * - `on_job_finished()` commits the validated graph update and publishes
  *   produced values on success; failure leaves state unchanged except for
  *   errors after graph mutation, which still need a rollback TODO.
@@ -79,28 +85,33 @@ namespace detail {
  * failed immediately.
  *
  * The caller must initialize `runtime::execution::default_scheduler()` before
- * submitting work, and must destroy the manager (and therefore this
- * coordinator) before closing the scheduler. The destructor requests stop for
- * every active job, closes the job scope, and joins all in-flight jobs; it
- * blocks, so it must not run on a worker of that same pool.
+ * submitting work. The destructor requests stop for every active job, closes
+ * the coordinator's `task_scope`, and joins all in-flight jobs; it blocks, so it
+ * must not run on a worker of that same pool. `scheduler::close()` cancels and
+ * joins every child scope before releasing the pool, so the manager may outlive
+ * the scheduler object; destroying the manager concurrently with `close()` is
+ * still not allowed.
  */
 class load_coordinator {
 public:
   /** @brief Result carried by a spawned load or update handle. */
-  using load_result_type = std::expected<void, std::error_code>;
+  using load_result_type = load_job::outcome_type;
 
   /** @brief Non-owning typed observer returned by `spawn_load()`. */
-  using load_handle_type = runtime::execution::handle<load_result_type>;
+  using load_handle_type = load_job::handle_type;
 
   /**
    * @brief Create a coordinator bound to the manager's private state.
    *
-   * @param state Manager state containing the graph, slots, and state lock
-   * @param registry Manager-owned immutable producer registry
+   * Producer resolution already happened in `manager::make_recipe_definition()`
+   * before a request reaches the coordinator, so the coordinator needs no
+   * registry: every definition carries the resolved non-owning producer pointer.
    *
-   * @pre @p state and @p registry outlive this coordinator
+   * @param state Manager state containing the graph, slots, and state lock
+   *
+   * @pre @p state outlives this coordinator
    */
-  load_coordinator(manager::state& state, const producer_registry& registry);
+  explicit load_coordinator(manager::state& state);
 
   load_coordinator(const load_coordinator&) = delete;
   load_coordinator(load_coordinator&&) = delete;
@@ -145,10 +156,11 @@ public:
   /**
    * @brief Handle completion of an active request.
    *
-   * On success, the request's validated plan subgraph is committed under the
-   * state unique lock. On failure, the graph is unchanged. The
-   * returned expected result is written to the request's handle and the next
-   * pending request is pumped.
+   * The execution result is stored on the active job, which also records the
+   * lifecycle state. On success, the job's validated plan subgraph is committed
+   * under the state unique lock. On failure, the graph is unchanged. The
+   * returned expected result is written to the job's completion state and the
+   * next pending request is pumped.
    *
    * Never throws: it is the terminal receiver callback of the job task, and an
    * exception would unwind into stdexec. Internal failures (including
@@ -156,8 +168,8 @@ public:
    * handle instead.
    *
    * @param sequence Submission sequence assigned by `spawn_load()`
-   * @param result Produced values or failure error; non-empty values are
-   *        published during commit
+   * @param result Produced values or failure error; it becomes the active job's
+   *        terminal result and non-empty values are published during commit
    */
   void on_job_finished(std::uint64_t sequence, load_result result) noexcept;
 
@@ -177,7 +189,7 @@ public:
 
 private:
   /** @brief Completion state shared by the coordinator and caller handle. */
-  using completion_state_type = runtime::execution::handle_state<load_result_type>;
+  using completion_state_type = load_job::completion_state_type;
 
   /** @brief One queued request and its completion state. */
   struct pending_load {
@@ -185,27 +197,20 @@ private:
     std::shared_ptr<completion_state_type> completion;
   };
 
-  /** @brief One validated request awaiting execution completion. */
-  struct active_load {
-    load_request request;
-    std::shared_ptr<const load_plan> plan;
-    load_claims claims;
-    std::shared_ptr<completion_state_type> completion;
-  };
-
   /**
-   * @brief Apply the validated plan subgraph to the live graph.
+   * @brief Apply one admitted job's plan subgraph to the live graph.
    *
-   * The caller must hold the manager state unique lock. The plan subgraph is
-   * the sole commit source: definitions and named edges are replaced for every
-   * node in the snapshot, while dependents outside the snapshot are preserved.
-   * Publication and generation advancement are separate TODO steps.
+   * The caller must hold the manager state unique lock and must pass the active
+   * registry entry: the job is the single commit source for its immutable plan
+   * and its terminal execution result. The plan subgraph supplies definitions
+   * and named edges for every node in the snapshot, while dependents outside
+   * the snapshot are preserved. Values are published and the slot generation
+   * advances only after the graph merge validates.
    *
-   * @param plan Immutable plan produced by build_load_plan
-   * @param result Execution result whose values are published when non-empty
+   * @param job Admitted job holding the validated plan and produced values
    * @return Success, or a validation/publication error
    */
-  [[nodiscard]] std::error_code commit_plan(const std::shared_ptr<const load_plan>& plan, const load_result& result);
+  [[nodiscard]] std::error_code commit_plan(const load_job& job);
 
   /**
    * @brief Write @p result to @p completion if it has not completed yet.
@@ -234,14 +239,6 @@ private:
   /** @brief Manager state shared with the manager facade. */
   manager::state& state_;
 
-  /**
-   * @brief Manager-owned immutable producer registry.
-   *
-   * Retained for future registry-driven producer resolution; definitions
-   * already carry the resolved non-owning producer pointer used by execution.
-   */
-  [[maybe_unused]] const producer_registry& registry_;
-
   /** @brief Protects @c pending_ and @c active_. */
   mutable std::mutex mutex_;
 
@@ -249,13 +246,13 @@ private:
   bool closing_ = false;
 
   /** @brief Owns every spawned job so destruction can join them. */
-  std::unique_ptr<stdexec::counting_scope> scope_;
+  std::optional<runtime::execution::task_scope> scope_;
 
   /** @brief Requests waiting for admission, in submission order. */
   std::deque<pending_load> pending_;
 
-  /** @brief Admitted requests awaiting execution completion. */
-  std::unordered_map<std::uint64_t, active_load> active_;
+  /** @brief Admitted jobs awaiting execution completion, keyed by sequence. */
+  std::unordered_map<std::uint64_t, load_job> active_;
 
   /** @brief Next submission sequence. */
   std::uint64_t next_sequence_ = 1;

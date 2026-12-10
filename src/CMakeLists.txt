@@ -10,13 +10,16 @@ target_include_directories(cyberverse_resource_static_lib PUBLIC ../src)
 # multi-URI demand lease, `manager.cpp` holds the manager
 # acquire/observation code, `asset_lease.cpp` the lease bookkeeping,
 # `asset_set.cpp` the demand tracking and snapshot publisher, and
-# `detail/asset_slot_set.cpp` the internal slot storage. `detail/recipe_node.cpp` holds the
-# detail recipe-definition normalization, shared node/edge maintenance, and
-# load-plan validation. `detail/load_coordinator.cpp` holds queueing, claims
+# `detail/asset_slot_set.cpp` the internal slot storage.
+# `detail/recipe_definition.cpp` holds the recipe-definition normalization,
+# `detail/load_plan.cpp` the load-plan validation, and `detail/recipe_graph.cpp`
+# the node/edge graph maintenance. `detail/load_coordinator.cpp` holds queueing, claims
 # admission, job submission, cancellation, and commit; `detail/load_executor.cpp`
-# holds the wavefront producer execution. Node erasure, subgraph extraction, and
-# subgraph merge are declared on the internal base but are not implemented yet.
-# The acquire-driven background load and reaping are still placeholders.
+# holds the wavefront producer execution. Node erasure (`erase_node`) is still
+# declared on the internal base but not implemented; dependency-closure
+# extraction (`build_sub_graph`) and subgraph merge (`merge_sub_graph`) are
+# implemented. The acquire-driven background load and reaping are still
+# placeholders.
 # runtime supplies execution::handle and stdexec; the detail producer interface
 # directly names stdexec::task, but resource still does not use scope_handle.
 set(
@@ -26,7 +29,6 @@ set(
   cyberverse/resource/asset_lease.hpp
   cyberverse/resource/asset_set.hpp
   cyberverse/resource/detail/asset_slot.hpp
-  cyberverse/resource/detail/recipe_graph_base.hpp
   cyberverse/resource/detail/uri_syntax.hpp
   cyberverse/resource/error.hpp
   cyberverse/resource/kind.hpp
@@ -45,7 +47,6 @@ set(
   cyberverse/resource/detail/recipe_node.hpp
   cyberverse/resource/detail/recipe_definition.hpp
   cyberverse/resource/detail/recipe_graph.hpp
-  cyberverse/resource/detail/recipe_sub_graph.hpp
   cyberverse/resource/uno.hpp
   cyberverse/resource/uri.hpp
   cyberverse/resource/uri_literal.hpp
@@ -55,8 +56,8 @@ set(
 # The URI layer needs the registry/parser and the kind/URI stream operators;
 # manager.cpp, asset_lease.cpp, asset_set.cpp, detail/load_claims.cpp,
 # detail/load_coordinator.cpp, detail/load_plan_build.cpp,
-# detail/producer_registry.cpp, and detail/recipe_node.cpp hold the out-of-line
-# data-model code.
+# detail/load_plan.cpp, detail/producer_registry.cpp, detail/recipe_definition.cpp,
+# and detail/recipe_graph.cpp hold the out-of-line data-model code.
 set(
   SOURCE_FILES
   cyberverse/resource/asset_lease.cpp
@@ -70,7 +71,9 @@ set(
   cyberverse/resource/io.cpp
   cyberverse/resource/detail/producer_registry.cpp
   cyberverse/resource/manager.cpp
-  cyberverse/resource/detail/recipe_node.cpp
+  cyberverse/resource/detail/recipe_graph.cpp
+  cyberverse/resource/detail/load_plan.cpp
+  cyberverse/resource/detail/recipe_definition.cpp
   cyberverse/resource/uri.cpp
 )
 

@@ -35,12 +35,11 @@ class load_plan;
  * recomputed. `reads` contains the materialized input URIs and the recipe
  * definitions read for derivation.
  *
- * Current stage: `conflicts_with()` and `derive_load_claims()` are implemented.
- * This type is populated by the coordinator during admission. It is not
- * populated by the coordinator yet. Graph validation lives in
- * `load_coordinator::validate_update()`; the coordinator instead admits at most
- * one active request, which makes cross-job conflicts impossible without using
- * claims. Plan/claims derivation and parallel admission are future work.
+ * `load_coordinator::pump()` derives claims for every candidate plan through
+ * `derive_load_claims()` and compares them with every active job through
+ * `conflicts_with()`. A conflicting request stays pending, so multiple
+ * non-conflicting jobs may run at once. Graph validation (duplicate targets,
+ * missing dependencies, cycles) happens in the plan builder before admission.
  */
 struct load_claims {
   /** @brief URIs read during loading. */
@@ -55,7 +54,7 @@ struct load_claims {
    * @param other Other active claim set
    * @return True when reads/writes overlap in a way that forbids concurrent run
    *
-   * @note Implemented; admission does not call it yet.
+   * @note Called by `load_coordinator::pump()` during admission.
    */
   [[nodiscard]] bool conflicts_with(const load_claims& other) const noexcept;
 };

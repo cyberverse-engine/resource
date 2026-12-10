@@ -18,7 +18,6 @@
 #include <span>
 #include <system_error>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -46,7 +45,7 @@ using update_handle_type = runtime::execution::handle<update_result_type>;
 manager::manager() : manager(producer_map_type{}) {}
 
 manager::manager(producer_map_type producers)
-    : producers_(std::move(producers)), coordinator_(std::make_unique<detail::load_coordinator>(state_, producers_)) {}
+    : producers_(std::move(producers)), coordinator_(std::make_unique<detail::load_coordinator>(state_)) {}
 
 manager::~manager() = default;
 

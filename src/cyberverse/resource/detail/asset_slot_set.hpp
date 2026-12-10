@@ -36,9 +36,9 @@ namespace detail {
  * - `find_or_create`, `publish`, and `advance_generation` require a unique
  *   lock.
  *
- * `generation()` is an atomic load and is safe without the state lock. The
- * future publication pass replaces a slot's data and advances the generation
- * while holding the state unique lock, so readers that copy values under the
+ * `generation()` is an atomic load and is safe without the state lock.
+ * `publish` replaces a slot's data and `advance_generation` bumps the epoch
+ * while the state unique lock is held, so readers that copy values under the
  * shared lock observe one consistent table version.
  *
  * The set is non-copyable/non-movable because slots are shared with leases and

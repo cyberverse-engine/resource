@@ -10,6 +10,7 @@
  */
 #include "cyberverse/resource/detail/load_coordinator.hpp"
 
+#include <cassert>
 #include <cstddef>
 #include <deque>
 #include <expected>
@@ -31,30 +32,31 @@
 #include "cyberverse/resource/detail/recipe_definition.hpp"
 #include "cyberverse/resource/detail/recipe_graph.hpp"
 #include "cyberverse/resource/producer_base.hpp"
+#include "cyberverse/runtime/execution/error.hpp"
 #include "cyberverse/runtime/execution/scheduler.hpp"
 
 namespace cyberverse {
 namespace resource {
 namespace detail {
 
-load_coordinator::load_coordinator(manager::state& state, const producer_registry& registry)
-    : state_(state), registry_(registry), scope_(std::make_unique<stdexec::counting_scope>()) {}
+load_coordinator::load_coordinator(manager::state& state) : state_(state) {}
 
 load_coordinator::~load_coordinator() {
   {
     std::lock_guard lock(mutex_);
     closing_ = true;
 
-    // Ask every active job to stop cooperatively. The job's public handle
-    // state owns the stop source, and the executor forwards the token to the
-    // running wave.
-    for (auto& [sequence, active] : active_) {
+    // Ask every active job to stop cooperatively. The job's completion state
+    // owns the stop source, and the executor forwards the token to the running
+    // wave.
+    for (auto& [sequence, job] : active_) {
       (void)sequence;
-      (void)active.completion->request_stop();
+      (void)job.completion->request_stop();
     }
 
     // No job can be admitted after this point: pump() and spawn_job_locked()
-    // both check closing_ under mutex_.
+    // both check closing_ under mutex_. Closing the scope rejects new
+    // submissions; the join below waits for the accepted ones.
     if (scope_) {
       scope_->close();
     }
@@ -66,7 +68,7 @@ load_coordinator::~load_coordinator() {
   // run on a worker of the same pool (same constraint as scheduler::close()).
   if (scope_) {
     try {
-      (void)stdexec::sync_wait(scope_->join());
+      scope_->join();
     } catch (...) {
       // A destructor must not throw. All jobs are still complete at this point
       // (join waits for the scope to drain); only the join's own delivery could
@@ -137,9 +139,9 @@ void load_coordinator::pump() {
         progress = false;
 
         std::unordered_set<uri> provider_targets;
-        for (const auto& [sequence, active] : active_) {
+        for (const auto& [sequence, job] : active_) {
           (void)sequence;
-          for (const auto& definition : active.request.definitions) {
+          for (const auto& definition : job.request.definitions) {
             if (definition) {
               provider_targets.insert(definition->uri());
             }
@@ -186,11 +188,25 @@ void load_coordinator::pump() {
             continue;
           }
 
+          // A caller may have cancelled this request while it was deferred.
+          // Skip the dispatch entirely: the executor's head check would return
+          // operation_canceled immediately, so the observable outcome is the
+          // same and the pool never starts a job that is already abandoned.
+          // The check sits after planning so an invalid plan still reports its
+          // own error, and it is advisory: cancellation can still arrive after
+          // admission, where the running task observes it through the stop
+          // token.
+          if (next.completion->stop_requested()) {
+            complete(next.completion, std::unexpected(std::make_error_code(std::errc::operation_canceled)));
+            progress = true;
+            continue;
+          }
+
           load_claims claims = derive_load_claims(**plan_result);
           bool conflict = false;
-          for (const auto& [sequence, active] : active_) {
+          for (const auto& [sequence, job] : active_) {
             (void)sequence;
-            if (claims.conflicts_with(active.claims)) {
+            if (claims.conflicts_with(job.claims)) {
               conflict = true;
               break;
             }
@@ -202,10 +218,11 @@ void load_coordinator::pump() {
 
           const std::uint64_t sequence = next.request.submission_sequence;
           active_.emplace(sequence,
-                          active_load{
+                          load_job{
                               .request = std::move(next.request),
                               .plan = std::move(*plan_result),
                               .claims = std::move(claims),
+                              .result = {},
                               .completion = std::move(next.completion),
                           });
 
@@ -245,21 +262,40 @@ void load_coordinator::on_job_finished(std::uint64_t sequence, load_result resul
       return;
     }
 
-    completion = active->second.completion;
-    if (result.error) {
-      outcome = std::unexpected(result.error);
+    load_job& job = active->second;
+    // The coordinator owns the job from admission until commit: a completion
+    // callback must find a fresh job, because the previous (and only) terminal
+    // transition erases it. Reaching a terminal state here would mean the
+    // execution reported twice.
+    assert(job.state == load_job_state::running);
+    completion = job.completion;
+    job.result = std::move(result);
+
+    if (job.result.error) {
+      // A cancelled execution is not a failure of the job itself: keep the two
+      // terminal states distinct so the recorded lifecycle matches why the job
+      // ended.
+      const bool cancelled = job.result.error == std::make_error_code(std::errc::operation_canceled);
+      job.state = cancelled ? load_job_state::cancelled : load_job_state::failed;
+      outcome = std::unexpected(job.result.error);
     } else {
+      job.state = load_job_state::committing;
       std::unique_lock state_lock(state_.mutex);
       std::error_code commit_error;
       try {
-        commit_error = commit_plan(active->second.plan, result);
+        commit_error = commit_plan(job);
       } catch (const std::bad_alloc&) {
         commit_error = std::make_error_code(std::errc::not_enough_memory);
       } catch (...) {
         commit_error = std::make_error_code(std::errc::io_error);
       }
       state_lock.unlock();
-      outcome = commit_error ? load_result_type{ std::unexpected(commit_error) } : load_result_type{};
+      if (commit_error) {
+        job.state = load_job_state::failed;
+        outcome = load_result_type{ std::unexpected(commit_error) };
+      } else {
+        job.state = load_job_state::completed;
+      }
     }
 
     active_.erase(active);
@@ -305,12 +341,32 @@ std::error_code load_coordinator::spawn_job_locked(std::uint64_t sequence) {
     return {};
   }
 
-  const active_load& job = active->second;
+  const load_job& job = active->second;
   auto& scheduler = runtime::execution::default_scheduler();
-  const auto pool = scheduler.pool_scheduler();
+
+  // The coordinator owns one child scope for all of its jobs. It is created on
+  // first use because a manager may be constructed before the global scheduler
+  // is initialized; the scope keeps the pool handle and is drained by
+  // scheduler::close() even if the manager outlives the scheduler object.
+  if (!scope_) {
+    try {
+      auto created = scheduler.make_scope();
+      if (!created) {
+        return runtime::execution::make_error_code(runtime::execution::scheduler_errc::not_initialized);
+      }
+      scope_.emplace(std::move(*created));
+    } catch (const std::system_error& error) {
+      // A manager may be used before default_scheduler().init(); the scheduler
+      // throws instead of returning an error code, so translate it back into
+      // the coordinator's error-code contract.
+      return error.code();
+    }
+  }
+
+  const auto pool = scope_->scheduler();
   if (!pool) {
-    // The caller must initialize the global scheduler before submitting work.
-    return runtime::execution::make_error_code(runtime::execution::scheduler_errc::not_initialized);
+    // The scheduler began closing between scope creation and this submission.
+    return runtime::execution::make_error_code(runtime::execution::scheduler_errc::closed);
   }
 
   load_execution_context context;
@@ -319,7 +375,7 @@ std::error_code load_coordinator::spawn_job_locked(std::uint64_t sequence) {
     completion->set_progress(value);
   };
 
-  auto task = async_evaluate_plan(job.plan, scheduler, std::move(context));
+  auto task = async_evaluate_plan(job.plan, *pool, std::move(context));
   auto work = stdexec::then(std::move(task), [this, sequence](load_result result) noexcept {
     on_job_finished(sequence, std::move(result));
   });
@@ -333,19 +389,14 @@ std::error_code load_coordinator::spawn_job_locked(std::uint64_t sequence) {
     on_job_finished(sequence, load_result{ .error = std::make_error_code(std::errc::operation_canceled) });
   });
 
-  try {
-    // starts_on defers the job body to the pool, so no job code runs while the
-    // coordinator mutex is held.
-    stdexec::spawn(stdexec::starts_on(*pool, std::move(terminal)), scope_->get_token());
-  } catch (const std::bad_alloc&) {
-    return runtime::execution::make_error_code(runtime::execution::scheduler_errc::submit_failed);
-  } catch (...) {
-    return runtime::execution::make_error_code(runtime::execution::scheduler_errc::submit_failed);
-  }
-  return {};
+  // task_scope::submit defers the job body to the pool, so no job code runs
+  // while the coordinator mutex is held.
+  return scope_->submit(std::move(terminal));
 }
 
-std::error_code load_coordinator::commit_plan(const std::shared_ptr<const load_plan>& plan, const load_result& result) {
+std::error_code load_coordinator::commit_plan(const load_job& job) {
+  const std::shared_ptr<const load_plan>& plan = job.plan;
+  const load_result& result = job.result;
   if (!plan) {
     return std::make_error_code(std::errc::invalid_argument);
   }
@@ -368,6 +419,15 @@ std::error_code load_coordinator::commit_plan(const std::shared_ptr<const load_p
     return std::make_error_code(std::errc::invalid_argument);
   }
 
+  // TODO(transaction): commit is not atomic. `merge_sub_graph` mutates the graph
+  // before publication and gives only the basic guarantee: a `bad_alloc` while
+  // it removes old edges or installs new nodes/edges can leave a partially
+  // merged graph. Publication is the second half of the same transaction and can
+  // also fail after some slots were already replaced. In both cases the
+  // generation is not advanced and the handle reports `not_enough_memory`, but
+  // nothing rolls the graph, slots, or generation back. Completing this needs a
+  // staged merge/publication applied atomically (or rolled back on failure)
+  // before generation advancement.
   // Graph merge is the structural commit. Validation above happens first so a
   // bad publication set cannot leave the graph changed.
   if (!state_.graph.merge_sub_graph(plan->sub_graph())) {
@@ -378,9 +438,7 @@ std::error_code load_coordinator::commit_plan(const std::shared_ptr<const load_p
     return {};
   }
 
-  // TODO(transaction): if a slot allocation throws here, the graph merge has
-  // already been applied. The graph + publication + generation rollback remains
-  // unimplemented; this path currently provides only basic exception safety.
+  // Second half of the transaction; see the TODO above.
   try {
     for (const auto& [target, data] : result.values) {
       state_.slots.publish(target, data);
