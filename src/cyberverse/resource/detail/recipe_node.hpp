@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "cyberverse/resource/uri.hpp"
+#include "cyberverse/resource/version.hpp"
 
 namespace cyberverse {
 namespace resource {
@@ -54,12 +55,15 @@ class recipe_graph;
  * changing the node's address or adjacency. A node created without a definition
  * has none; nodes that a load plan must evaluate always have one.
  *
- * Revisions and content hashes are deliberately absent: recipe identity is
- * still undecided, so a node is its URI, named adjacency, and optional
- * definition.
+ * Each node carries a graph-local `revision()`: the graph stamps it when the
+ * node is created or written by `recipe_graph::merge_sub_graph()`. The revision
+ * is meaningful only inside the owning graph; comparing revisions of nodes from
+ * different graphs is meaningless. It measures the last graph write of the
+ * node, not a content identity or a semantic diff.
  *
  * Thread safety: a node is not synchronized. All access, especially edge
- * mutation, must be serialized externally.
+ * mutation, must be serialized externally. The revision field follows the same
+ * rule: the owning manager graph updates it under its state lock.
  */
 class recipe_node {
 public:
@@ -97,6 +101,18 @@ public:
    * @return Registered URI identity
    */
   [[nodiscard]] resource::uri uri() const noexcept { return uri_; }
+
+  /**
+   * @brief Graph-local revision at which this node was last written.
+   *
+   * The owning graph assigns the value when it creates the node or when
+   * `recipe_graph::merge_sub_graph()` writes it. A revision is meaningful only
+   * inside that graph; comparing it with a node in another graph is
+   * meaningless. It is not a content identity.
+   *
+   * @return Node revision
+   */
+  [[nodiscard]] revision_type revision() const noexcept { return revision_; }
 
   /**
    * @brief Named nodes this recipe depends on.
@@ -165,6 +181,9 @@ private:
 
   /** @brief Immutable recipe content; may be null for topology-only nodes. */
   std::shared_ptr<const recipe_definition> definition_;
+
+  /** @brief Graph-local revision assigned by the owning graph. */
+  revision_type revision_ = initial_revision;
 
   /** @brief Named dependencies; mutated only by the owning graph. */
   dependency_map dependencies_;

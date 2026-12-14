@@ -66,24 +66,22 @@
   be inherited or copied/moved. It has no `data()` and no `void*` entry point:
   it stores the implementation value in private type-erased storage
   (`std::shared_ptr<void>`) and exposes it only through kind-checked
-  `cast<K>()`. Its private fields are `kind_`, `create_by_`, `recipe_hash_`
-  (a plain `int` placeholder until a dedicated recipe hash type lands), and
-  `impl_`; it deliberately stores no publication generation. The only
-  construction path is `make_asset_data<K>(create_kind, int recipe_hash,
-  asset_data_impl_type_t<K>)`. Pass `recipe_hash == 0` exactly when
-  `create_by == create_kind::manual`; the factory asserts that relation in
-  debug builds and never invents a hash. Do not add a public constructor or any
-  raw pointer accessor. `cast<K>()` must remain a kind comparison plus
-  `static_cast`; the `cyberverse_resource_rtti_free_probe` OBJECT target
-  compiles the public headers with RTTI disabled and guards this rule.
-- `version.hpp` owns `generation_type` and `initial_generation` (0);
-  `revision_type`, `no_revision`, and `no_generation` were removed. A manager
-  generation is the epoch of its published asset-data table, not a field of
-  `asset_data`: a successful commit increments it under the write lock, while
-  `compute_updates` detects a changed value by
-  `std::shared_ptr<asset_data>` identity. Recipe identity (content hash vs
-  revision) is still undecided and is deliberately absent from the recipe
-  graph/node API.
+  `cast<K>()`. Its private fields are `kind_`, `create_by_`, and `impl_`; it
+  deliberately stores no revision or publication generation. The only
+  construction path is `make_asset_data<K>(create_kind, asset_data_impl_type_t<K>)`.
+  Do not add a public constructor or any raw pointer accessor. `cast<K>()` must
+  remain a kind comparison plus `static_cast`; the
+  `cyberverse_resource_rtti_free_probe` OBJECT target compiles the public
+  headers with RTTI disabled and guards this rule.
+- `version.hpp` owns `generation_type`/`initial_generation` (0) and
+  `revision_type`/`initial_revision` (0). A manager generation is the epoch of
+  its published asset-data table, not a field of `asset_data`: a successful
+  commit increments it under the write lock, while `compute_updates` detects a
+  changed value by `std::shared_ptr<asset_data>` identity. A recipe revision is
+  graph-local: a `detail::recipe_node` carries the revision at which it was last
+  written, and a `detail::recipe_graph` owns the current revision. Revisions of
+  nodes from different graphs are not comparable; they are not content
+  identities and are never persisted.
 - `detail::recipe_graph` (in `detail/recipe_graph.hpp`) is the internal
   URI-keyed node graph used for both the committed manager graph and owned
   candidate snapshots. It owns stable-address `detail::recipe_node` objects and
@@ -109,18 +107,22 @@
     dropping the old node's outgoing dependencies, and installing the incoming
     dependencies), auto-creates missing dependency nodes, and rejects the whole
     merge with `false` and no change if it would create a cycle. Merging a graph
-    into itself is a no-op that returns true. It prevalidates the complete
-    post-merge adjacency before mutating, but its apply phase only gives the
-    basic guarantee (see the commit transaction TODO).
+    into itself is a no-op that returns true. It stamps every source node and
+    every node created by the merge with `revision() + 1`; source revisions are
+    ignored. The graph revision is advanced by `advance_revision()` after a
+    successful update commit. It prevalidates the complete post-merge adjacency
+    before mutating, but its apply phase only gives the basic guarantee (see the
+    commit transaction TODO). `build_sub_graph()` creates a fresh graph starting
+    at `initial_revision`; revisions are not copied across graph objects.
   - Declared only in this stage (no definitions; do not call):
     `erase_node(uri)` and `erase_node(span<const uri>)` cascade to all
     transitive dependents and remove every touching edge (missing URIs are
     ignored).
   - Nodes expose a read-only `dependencies()` name→node map,
-    `dependency(name)`, and `dependents()` node set. Iteration order is
-    unspecified and views are invalidated by the next edge mutation or node
-    erasure. The name is the producer input port; the dependency URI remains
-    the graph identity. There is no revision or synchronization.
+    `dependency(name)`, `dependents()`, and a graph-local `revision()`. Iteration
+    order is unspecified and views are invalidated by the next edge mutation or
+    node erasure. The name is the producer input port; the dependency URI remains
+    the graph identity. There is no internal synchronization.
 - `detail::recipe_node` (in `detail/recipe_node.hpp`) is owned by the graph; it
   exposes its URI, the two adjacency views, and an optional immutable
   `std::shared_ptr<const detail::recipe_definition>` through `definition()`.
@@ -153,7 +155,7 @@
   producer owner must outlive every definition, graph, and load plan holding
   it. Dependency names are non-empty and unique; dependency URIs are unique;
   duplicates are rejected instead of silently deduplicated. It stores no
-  source, priority, hash, or fingerprint. It is copyable and shared through
+  source, priority, or fingerprint. It is copyable and shared through
   `std::shared_ptr<const recipe_definition>`; `manager::spawn_upsert_recipe`
   owns the `desc::recipe` -> definition conversion before submitting the request.
 - `detail::load_plan` (in `detail/load_plan.hpp`) is the immutable, move-only
@@ -193,7 +195,8 @@
     advances `running` -> `committing` -> `completed`/`failed`/`cancelled`
     before releasing it, so commit reads the job instead of a separate
     plan/result pair. The job stores no handle; the returned handle belongs to
-    the caller. The queue stores `load_request`, not `load_job`.
+    the caller. The queue stores a `pending_load` (the `load_request` plus the
+    caller's completion state), not a `load_job`.
   - `load_coordinator` (`detail/load_coordinator.hpp`/`.cpp`): manager-owned
     queue/validation/commit coordinator. `spawn_load(load_request)` creates a
     typed `handle<std::expected<void, std::error_code>>`, assigns a sequence,
@@ -210,9 +213,10 @@
     owns one lazily created `runtime::execution::task_scope` for all of its jobs
     (created by `default_scheduler().make_scope()` on the first admitted job, so
     a manager may be constructed before the scheduler is initialized;
-    `make_scope()` throws `std::system_error(not_initialized)` in that state, so
-    `spawn_job_locked()` catches it and returns the carried error code to keep
-    the coordinator's error-code contract); the scope
+    `make_scope()` returns `std::nullopt` in that state and may throw
+    `std::system_error` while constructing the scope, so `spawn_job_locked()`
+    maps the empty result to `not_initialized` and catches the exception to
+    keep the coordinator's error-code contract); the scope
     keeps the pool handle and is drained by `scheduler::close()` as well. The job runs
     `detail::async_evaluate_plan`, then `on_job_finished()` commits the
     validated operation under the state unique lock on success or leaves the
@@ -271,7 +275,9 @@
     already-resolved producer (no second lookup, producer `error_code` passed
     through, exceptions converted to `invalid_argument`). `find()` returns a
     non-const `producer_base*` so the import layer can store it in
-    `recipe_definition`. No registration API after construction.
+    `recipe_definition`. Producers are loaded once at startup: the registry is
+    constructed with the complete map and never mutates, and there is
+    intentionally **no** runtime registration, replacement, or removal API.
   - `desc/format_decoder.hpp` (optional public header, not in the umbrella):
     `desc::params_decoder<T>{}.decode(params, value)` dispatches on the private
     source format and calls `params_decoder<T>::decode_value(reader, value)`.
@@ -353,8 +359,8 @@
   - **Very simple members stay inline in the header**: defaulted special
     members, trivial constructors, and one-line accessors/observers, including
     a single locked map/atomic read (e.g. manager `get`/`asset_contains`/
-    `asset_generation`/`asset_count`, and `asset_lease` `is_attached`/
-    `size`/`contains`).
+    `asset_generation`/`recipe_revision`/`asset_count`, and `asset_lease`
+    `is_attached`/`size`/`contains`).
   - **Non-trivial operations live in the matching `.cpp`** (`manager.cpp`,
     `detail/asset_slot_set.cpp`, `asset_lease.cpp`, `asset_set.cpp`,
     `detail/load_claims.cpp`, `detail/load_coordinator.cpp`,
@@ -379,13 +385,15 @@
 - `manager` privately holds one nested `state`, whose `mutex`
   protects the recipe graph, the `asset_slot_set`, and the published slot data.
   `get()`/`get(range)`/`compute_updates()`/`asset_contains`/`asset_count`/
-  `asset_use_count` take the shared lock; `acquire` takes the shared lock on
-  its hit path and the unique lock only to create a missing slot. The commit
-  path (and the future reaping pass) replaces slot data and advances the
-  slot-set generation inside that unique lock. `asset_generation` reads the
-  slot-set atomic generation without the state lock. Public manager method names are
-  `asset_contains`, `asset_generation`, and `asset_use_count`; the old
-  unprefixed names are gone. `asset_count` is unchanged.
+  `asset_use_count`/`recipe_revision` take the shared lock; `acquire` takes the
+  shared lock on its hit path and the unique lock only to create a missing slot.
+  The commit path (and the future reaping pass) replaces slot data, advances the
+  slot-set generation, and advances the recipe-graph revision inside that unique
+  lock. `asset_generation` reads the slot-set atomic generation without the state
+  lock. Public manager method names are `asset_contains`, `asset_generation`,
+  `recipe_revision`, and `asset_use_count`; the old unprefixed names are gone.
+  `asset_count` is unchanged. `recipe_revision` is graph-local and advances only
+  after a successful update merge; acquire commits do not change it.
   - Single `get(uri)` returns the current `std::shared_ptr<asset_data>` (null
     when missing/unloaded).
   - Range `get(range, generation_type* out_generation = nullptr)` returns one
@@ -480,7 +488,7 @@
     `std::shared_ptr<asset_data>`.
 - Stage boundary: `manager::acquire` (tuple), `manager::get` (single and range
   with optional generation), `manager::compute_updates`, `manager::asset_contains`,
-  `manager::asset_generation`, `manager::asset_use_count`, `manager::asset_count`,
+  `manager::asset_generation`, `manager::recipe_revision`, `manager::asset_use_count`, `manager::asset_count`,
   the multi-URI `asset_lease` bookkeeping, the `asset_set`
   acquire/update/get/pin bookkeeping, the detail recipe graph node/edge
   API, `desc::recipe`, `detail::recipe_definition`, the validated
@@ -491,13 +499,14 @@
   `detail::asset_slot_set`, the manager-owned producer registry, and the
   coordinator are wired into manager. Producer execution, update/acquire plan
   building (`detail/load_plan_build`: `build_load_plan`/`build_acquire_plan`),
-  claim admission, commit-time publication, and generation advancement are
-  implemented, including `asset_slot_set::publish`/`advance_generation`.
-  Update commits merge the plan subgraph; acquire commits only publish values.
+  claim admission, commit-time publication, and revision/generation advancement
+  are implemented, including `asset_slot_set::publish`/`advance_generation`.
+  Update commits merge the plan subgraph and advance the graph revision; acquire
+  commits only publish values and do not change the revision.
   `build_sub_graph` and `merge_sub_graph` are implemented on the graph;
   only `erase_node` remains declaration-only. Reload requests are still
   rejected with `operation_not_supported`; reaping, recipe
-  source/priority/hash and stage, recipe payload/evaluation, and additional
+  source/priority and stage, recipe payload/evaluation, and additional
   manager recipe query/edit APIs remain unimplemented. The current load plan is
   a single all-or-none failure domain; do not add partial-success or
   multi-closure APIs before the TODO design is resolved.
@@ -508,6 +517,9 @@
   concurrency, incremental topology changes, or graph-as-sender composition
   without a new design; the executor deliberately keeps one atomic failure
   domain, waits for in-flight siblings, and never commits a partial plan.
+  A strategy abstraction (sequential/wavefront/dag) is tracked in
+  `docs/load-todo.md` L28; update this rule and `docs/load-design.md` before
+  implementing it.
 - URI registration errors use `errc` / `error_category()`; keep the enumerator
   values stable. Do not add load/update error enumerators; failures are reported
   through the execution handle or `update_result`.
@@ -519,10 +531,11 @@
   caller map passed directly (pointer-identity diff),
   `manager::asset_use_count`, multi-URI lease
   copy/move/merge/erase (including duplicate-URI copy and move merges), the
-  asset_set acquire/update/pin behavior, the `detail::recipe_graph` API
-  (node dedupe, named edges, duplicate name/URI/self/cycle rejection, symmetric
-  adjacency, name/URI removal, dependency-closure extraction, and self/candidate
-  merging), the `desc::recipe` field/default/aggregate contract,
+  asset_set acquire/update/pin behavior, graph-local revision stamping/advance
+  and detached-subgraph reset, the `detail::recipe_graph` API (node dedupe,
+  named edges, duplicate name/URI/self/cycle rejection, symmetric adjacency,
+  name/URI removal, dependency-closure extraction, and self/candidate merging),
+  the `desc::recipe` field/default/aggregate contract,
   `detail::recipe_definition` kind/named-dependency normalization, node definition attachment, valid/invalid
   `detail::load_plan` construction, the manager/asset_slot_set API shape,
   async spawn prebuild/graph-validation handles, async task completion/commit,
@@ -571,6 +584,9 @@
   per-thread text pool instead of auto-scaling; every timed iteration must miss
   the registry, or it silently becomes a read. Build and run benchmarks under
   `/tmp` in a Release configuration, like tests.
-- The design review and next-stage decisions live in
-  `docs/resource_model.md`; the URI architecture and TODO list live in
-  `docs/uri.md`; keep both in sync when the API changes.
+- Documentation is split by module under `docs/`: start at
+  `docs/overall-design.md`, then use `<module>-design.md` (contracts/design),
+  `<module>-module.md` (implemented status), and `<module>-todo.md` (remaining
+  work) for `uri`, `asset`, `recipe`, `load`, and `manager`. Keep the affected
+  module docs in sync when the API, locking, or lifetime semantics change; the
+  old `resource_model.md`, `todo.md`, and `uri.md` are retired.

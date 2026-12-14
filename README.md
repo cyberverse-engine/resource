@@ -7,7 +7,7 @@ backed by a private process-wide registry, `uri_literal`/`_uri` validate URIs
 at compile time, `kind` is the append-only resource-kind catalog, and `errc`
 carries URI registration errors.
 
-The data model is a **design-stage API skeleton**. Public types are
+The data model is implemented for the current stage. Public types are
 `asset_data`/`make_asset_data`, `asset_lease`, `asset_set`,
 `asset_set::snapshot`, `desc::recipe`, `producer_base`, and `manager`. Recipe topology, definitions, load plans, the slot storage, and the
 load coordinator live under `detail/` and are not part of the public surface.
@@ -18,10 +18,15 @@ claim-based admission, wavefront producer execution (`detail::load_executor`),
 cancellation, progress, and success-gated graph commit with publication and
 generation bumps are implemented. `acquire` submits an acquire request for
 targets without published data and returns a typed load handle; reaping remains
-a placeholder. See
-[`docs/resource_model.md`](docs/resource_model.md) for the design review, open
-gaps, and next-stage decisions. The URI identity architecture, benchmark
-results, and TODO list live in [`docs/uri.md`](docs/uri.md).
+a placeholder.
+
+The documentation is split by module: start at
+[`docs/overall-design.md`](docs/overall-design.md) for the architecture and
+module index, then use `<module>-design.md`, `<module>-module.md`, and
+`<module>-todo.md` for the current design, implementation status, and remaining
+work. The URI identity architecture and benchmark results are in
+[`docs/uri-design.md`](docs/uri-design.md) and
+[`docs/uri-module.md`](docs/uri-module.md).
 
 The core library depends on the C++ standard library, `Threads::Threads`, and
 `cyberverse::runtime` for `execution::handle`; it does not depend on
@@ -67,14 +72,14 @@ Boost.JSON reader (`format_json`) and the `recipe_json` importer. A core-only co
   after its owning module provides an explicit specialization.
   `asset_data::cast<K>()` is a kind-tag check, never a `dynamic_cast`; the
   public headers compile with RTTI disabled.
-- Data model API (design stage):
+- Data model API:
   - `asset_data` is final, non-polymorphic, and not inheritable; it stores one
     immutable `asset_data_impl_type_t<K>` value behind private type-erased
     storage and is created only by
-    `make_asset_data<K>(create_kind, int recipe_hash, asset_data_impl_type_t<K>)`.
+    `make_asset_data<K>(create_kind, asset_data_impl_type_t<K>)`.
     `cast<K>()` is the only data access path; there is no `void*` API. It
-    records kind, creation origin, and a placeholder `int` recipe hash, and
-    deliberately stores no publication generation.
+    records kind and creation origin, and deliberately stores no revision or
+    publication generation. Recipe revision belongs to `detail::recipe_node`.
   - `detail::asset_slot` (internal, `detail/asset_slot.hpp`, not included by the
     umbrella) is the URI-keyed logical slot created by `manager`. It holds the
     currently published `shared_ptr<asset_data>` and an atomic demand count; the
@@ -98,9 +103,11 @@ Boost.JSON reader (`format_json`) and the `recipe_json` importer. A core-only co
     dependency)` (duplicate names/edges, self-edges, and cycles rejected),
     `size`, `edge_count`, and read-only `for_each_node`. Nodes expose read-only
     name→node `dependencies()`, a `dependency(name)` lookup, `dependents()`, and
-    an optional immutable definition. There is no revision counter or bump
-    logic. The graph is non-copyable and non-movable; node erasure with
-    transitive-dependent cascading is **declared but not implemented yet**.
+    an optional immutable definition. Each node carries a graph-local
+    `revision()`; `merge_sub_graph` stamps the nodes it writes and the update
+    commit advances the graph revision. Revisions are meaningful only inside
+    their owning graph. The graph is non-copyable and non-movable; node erasure
+    with transitive-dependent cascading is **declared but not implemented yet**.
     Dependency-closure `build_sub_graph` returns a new owned graph through
     `unique_ptr`, and overwrite-with-cycle-check `merge_sub_graph` prevalidates
     the complete post-merge adjacency before mutating; merging a graph into
@@ -163,7 +170,7 @@ Boost.JSON reader (`format_json`) and the `recipe_json` importer. A core-only co
     returns its id/version/params. The producer owner must outlive every
     definition and load plan holding it. Names and dependency URIs are unique;
     the definition is copyable because params share immutable storage. It has
-    no source, priority, hash, or fingerprint; `manager::spawn_upsert_recipe`
+    no source, priority, or fingerprint; `manager::spawn_upsert_recipe`
     converts `desc::recipe` into it before submitting the update request.
   - `detail::load_plan` (in `detail/load_plan.hpp`) is an immutable, move-only
     snapshot for one update/reload: it owns a `detail::recipe_graph`
@@ -242,8 +249,10 @@ Boost.JSON reader (`format_json`) and the `recipe_json` importer. A core-only co
       value in the diff means the URI currently has no data. The input range is
       traversed once and never copied, so an `asset_set` can pass its tracked
       map directly;
-    - observers: `asset_contains`, `asset_generation`, `asset_count`, and
-      `asset_use_count` (the current demand count of one asset).
+    - observers: `asset_contains`, `asset_generation`, `recipe_revision`,
+      `asset_count`, and `asset_use_count` (the current demand count of one
+      asset). `recipe_revision` is the graph-local revision advanced by update
+      commits.
   - `asset_set` tracks acquired URIs and publishes snapshots. It privately holds
     an `asset_lease`, a `URI -> std::shared_ptr<asset_data>` map (`data_`), and
     the last update generation. `acquire(uri)` / `acquire(span)` call the
@@ -280,9 +289,10 @@ Recipe graph/node/definition/load types, `detail::asset_slot_set`, and the
 load coordinator are internal and deliberately omitted from the
 umbrella. `manager.hpp` transitively includes `detail/producer_registry.hpp`,
 `detail/asset_slot_set.hpp`, and `detail/recipe_graph.hpp` because the private
-registry and nested `manager::state` hold them by value; that is the only
-public-header detail include exception, and consumers must not name those detail
-types.
+registry and nested `manager::state` hold them by value. The two public-header
+detail include exceptions are `manager.hpp` (these three headers) and
+`uri_literal.hpp` (which includes `detail/uri_syntax.hpp` for the shared
+constexpr parser); consumers must not name those detail types.
 
 ## URI example
 
@@ -314,11 +324,12 @@ if (!parsed) {
 res::uri target = res::must_make_uri("@texture/cyberverse-engine/albedo");
 ```
 
-## Data model example (design stage)
+## Data model example
 
 The following sketch shows the intended API shape. Recipe upserts and acquire
 loads execute asynchronously through the coordinator. See
-`docs/resource_model.md`.
+[`docs/overall-design.md`](docs/overall-design.md) for the cross-module flow and
+[`docs/manager-design.md`](docs/manager-design.md) for the facade contract.
 
 ```cpp
 #include <expected>
@@ -346,13 +357,10 @@ struct asset_data_impl_type<kind::mesh> {
 };
 } // namespace cyberverse::resource
 
-// The recipe hash is an explicit placeholder for now: 0 means "no recipe".
 auto mesh = res::make_asset_data<res::kind::mesh>(
     res::create_kind::manual,
-    0,
     my_mesh_data{ .vertex_count = 24 });
 const my_mesh_data* typed = mesh->cast<res::kind::mesh>();
-const int legacy_metadata = mesh->recipe_hash();
 
 res::manager manager;
 const res::uri module_uri = res::must_make_uri("@mesh/cyberverse-engine/module");
@@ -411,15 +419,16 @@ publisher, `detail/recipe_graph.cpp` for graph node/edge maintenance,
   `load_coordinator`, `producer`, `producer_registry`, and `uri_syntax`.
 - `manager.hpp` includes `detail/producer_registry.hpp`,
   `detail/asset_slot_set.hpp`, and `detail/recipe_graph.hpp` because the private
-  registry and nested `manager::state` hold them by value; this is the
-  public-header detail exception.
+  registry and nested `manager::state` hold them by value; this is one of the
+  two public-header detail exceptions (the other is `uri_literal.hpp` including
+  `detail/uri_syntax.hpp` for the shared constexpr parser).
 - Remaining header-inline types: `error` / `uno`, `kind`, `version`,
   `uri` / `uri_literal`, and the asset/lease/set/manager wrappers.
 
 Implemented today: asset data construction and casting, the multi-URI
 `asset_lease`, manager synchronous `acquire` with acquire-driven loading, range
-`get`, `compute_updates`, `asset_contains`, `asset_generation`, `asset_count`,
-`asset_use_count`, and `spawn_upsert_recipe`, the public `producer_base`
+`get`, `compute_updates`, `asset_contains`, `asset_generation`, `recipe_revision`,
+`asset_count`, `asset_use_count`, and `spawn_upsert_recipe`, the public `producer_base`
 interface and manager-owned `producer_registry`, coordinator
 queue/plan-validation/claims admission/asynchronous submission for update and
 acquire requests, `load_claims::conflicts_with`, the `asset_set`
@@ -429,11 +438,11 @@ and slots under one mutex, with the registry owning producer implementations.
 Successful update and acquire commits publish produced values and advance the
 generation; `asset_set::update` sees them.
 
-Declared but not implemented: `erase_node` and `reload` requests (they complete
-with `operation_not_supported`). Remaining placeholders: recipe
-source/priority/hash and stage, recipe payload evaluation, and asset-data
+Declared but not implemented: `erase_node`. `reload` requests complete with
+`operation_not_supported`. Remaining placeholders: recipe
+source/priority and stage, recipe payload evaluation, and asset-data
 reaping. A load plan is one atomic failure domain; multi-closure refinement is
-tracked in `docs/todo.md`.
+tracked in [`docs/load-todo.md`](docs/load-todo.md).
 
 `runtime` is a real dependency for the typed `runtime::execution::handle<R, E>`
 used by acquire and recipe updates; the producer interface also names

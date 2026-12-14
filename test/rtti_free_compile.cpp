@@ -49,7 +49,7 @@ namespace rtti_free_probe {
  */
 [[nodiscard]] int probe() {
   auto object = cyberverse::resource::make_asset_data<cyberverse::resource::kind::mesh>(
-      cyberverse::resource::create_kind::manual, 0, mesh_impl{ .vertex_count = 1 });
+      cyberverse::resource::create_kind::manual, mesh_impl{ .vertex_count = 1 });
 
   const auto* typed = object->cast<cyberverse::resource::kind::mesh>();
   using params_type = cyberverse::resource::desc::producer_params;

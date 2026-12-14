@@ -39,9 +39,11 @@ recipe_node& recipe_graph::add_node(uri target, std::shared_ptr<const recipe_def
   auto node = nodes_.find(target);
   if (node == nodes_.end()) {
     std::unique_ptr<recipe_node> created{ new recipe_node{ target, std::move(definition) } };
+    created->revision_ = revision_;
     node = nodes_.try_emplace(target, std::move(created)).first;
   } else {
     node->second->definition_ = std::move(definition);
+    node->second->revision_ = revision_;
   }
   return *node->second;
 }
@@ -316,6 +318,11 @@ bool recipe_graph::merge_sub_graph(const recipe_graph& other) {
     return false;
   }
 
+  // Nodes written by this merge are stamped with the target graph's next
+  // revision. Source revisions are deliberately ignored: a revision is only
+  // meaningful inside the graph that assigned it.
+  const revision_type next_revision = revision_ + 1;
+
   // Prevalidation passed. Remove old outgoing edges only for source nodes that
   // carry a definition (actual replacements), then install source definitions
   // and edges. Topology-only source nodes preserve existing target adjacency.
@@ -346,7 +353,8 @@ bool recipe_graph::merge_sub_graph(const recipe_graph& other) {
   }
   for (uri target : final_nodes) {
     if (find(target) == nullptr) {
-      (void)add_node(target);
+      recipe_node& created = add_node(target);
+      created.revision_ = next_revision;
     }
   }
   for (const recipe_node* node : source_nodes) {
@@ -355,6 +363,15 @@ bool recipe_graph::merge_sub_graph(const recipe_graph& other) {
         throw std::logic_error("recipe_graph: prevalidated merge edge was rejected");
       }
     }
+  }
+
+  // Stamp after the structural writes so the revision describes a completed
+  // merge. A failure above still leaves only the basic exception guarantee; see
+  // the commit transaction TODO.
+  for (const recipe_node* node : source_nodes) {
+    recipe_node* target_node = find(node->uri());
+    assert(target_node != nullptr);
+    target_node->revision_ = next_revision;
   }
   return true;
 }

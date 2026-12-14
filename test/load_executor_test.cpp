@@ -191,13 +191,12 @@ public:
       break;
     }
     case behavior::wrong_kind:
-      co_return make_asset_data<kind::texture>(
-          create_kind::recipe, 1, load_executor_test::wrong_data_stub{ .value = 9 });
+      co_return make_asset_data<kind::texture>(create_kind::recipe, load_executor_test::wrong_data_stub{ .value = 9 });
     case behavior::success:
       break;
     }
-    co_return make_asset_data<kind::material>(
-        create_kind::recipe, 1, load_executor_test::material_data_stub{ .value = 1 });
+    co_return make_asset_data<kind::material>(create_kind::recipe,
+                                              load_executor_test::material_data_stub{ .value = 1 });
   }
 
   /** @brief Selected behavior for the next calls. */
@@ -336,7 +335,7 @@ TEST_CASE("build_execution_layout keeps materialized dependencies out of the wav
   const uri target = must_make_uri("@material/cyberverse-engine/layout_consumer");
 
   const auto value =
-      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 7 });
+      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 7 });
   const auto plan =
       make_plan({ make_definition(input, {}, &producer), make_definition(target, { { "input", input } }, &producer) },
                 { target },
@@ -545,7 +544,7 @@ TEST_CASE("async_evaluate_plan passes pinned materialized inputs", "[resource][e
   const uri input = must_make_uri("@material/cyberverse-engine/exec_materialized_input");
   const uri target = must_make_uri("@material/cyberverse-engine/exec_materialized_target");
   const auto pinned =
-      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 41 });
+      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 41 });
   const auto plan =
       make_plan({ make_definition(input, {}, &producer), make_definition(target, { { "input", input } }, &producer) },
                 { target },
@@ -724,7 +723,7 @@ TEST_CASE("build_acquire_plan materializes a published dependency", "[resource][
       make_graph({ make_definition(target, { { "input", input } }, &producer), make_definition(input, {}, &producer) });
 
   const auto input_value =
-      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 7 });
+      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 7 });
   const published_data_lookup published = [input, input_value](uri queried) -> std::shared_ptr<asset_data> {
     return queried == input ? input_value : std::shared_ptr<asset_data>{};
   };
@@ -767,7 +766,7 @@ TEST_CASE("build_acquire_plan reloads a dependency subtree with missing data", "
   // b is published, but its dependency c is not, so b's value may be stale and
   // b must be reloaded together with c instead of being pinned as an input.
   const auto b_value =
-      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 3 });
+      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 3 });
   const published_data_lookup published = [b, b_value](uri queried) -> std::shared_ptr<asset_data> {
     return queried == b ? b_value : std::shared_ptr<asset_data>{};
   };
@@ -790,7 +789,7 @@ TEST_CASE("build_acquire_plan skips published targets and keeps dependents out",
       { make_definition(target, {}, &producer), make_definition(dependent, { { "input", target } }, &producer) });
 
   const auto target_value =
-      make_asset_data<kind::material>(create_kind::manual, 0, load_executor_test::material_data_stub{ .value = 5 });
+      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 5 });
   const published_data_lookup published = [target, target_value](uri queried) -> std::shared_ptr<asset_data> {
     return queried == target ? target_value : std::shared_ptr<asset_data>{};
   };

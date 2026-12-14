@@ -239,6 +239,10 @@ public:
    * Entries whose held pointer is still the manager's current pointer are not
    * copied. The call does not trigger manager loading.
    *
+   * Recipe revision is intentionally not consulted or recorded: asset updates
+   * are detected by `shared_ptr<asset_data>` identity, while the graph revision
+   * is a separate graph-local epoch available as `manager::recipe_revision()`.
+   *
    * @return Post-update bookkeeping
    *
    * @throw std::bad_alloc When the diff or a map assignment fails; the map may

@@ -126,12 +126,25 @@ public:
     if (return_null_result) {
       co_return nullptr;
     }
-    if (output_kind == cyberverse::resource::kind::texture) {
-      co_return make_asset_data<cyberverse::resource::kind::texture>(
-          cyberverse::resource::create_kind::recipe, 1, texture_data_stub{ .width = 4 });
+    if (reuse_output) {
+      std::lock_guard lock(output_mutex);
+      if (cached_output) {
+        co_return cached_output;
+      }
     }
-    co_return make_asset_data<cyberverse::resource::kind::mesh>(
-        cyberverse::resource::create_kind::recipe, 1, mesh_data_stub{ .vertex_count = 1 });
+    std::shared_ptr<cyberverse::resource::asset_data> produced;
+    if (output_kind == cyberverse::resource::kind::texture) {
+      produced = make_asset_data<cyberverse::resource::kind::texture>(cyberverse::resource::create_kind::recipe,
+                                                                      texture_data_stub{ .width = 4 });
+    } else {
+      produced = make_asset_data<cyberverse::resource::kind::mesh>(cyberverse::resource::create_kind::recipe,
+                                                                   mesh_data_stub{ .vertex_count = 1 });
+    }
+    if (reuse_output) {
+      std::lock_guard lock(output_mutex);
+      cached_output = produced;
+    }
+    co_return produced;
   }
 
   [[nodiscard]] std::expected<std::shared_ptr<const void>, std::error_code>
@@ -154,6 +167,20 @@ public:
   bool throw_load_params = false;
   bool throw_execute = false;
   bool return_null_result = false;
+
+  /**
+   * @brief Reuse the first produced value pointer on every later execution.
+   *
+   * Used to verify that recipe revision and asset pointer identity are
+   * independent: a commit may advance revision while publishing the same
+   * `asset_data` pointer.
+   */
+  bool reuse_output = false;
+
+  /** @brief Serializes the cached output so reuse_output is thread-safe. */
+  mutable std::mutex output_mutex;
+  /** @brief First output retained when reuse_output is set. */
+  mutable std::shared_ptr<cyberverse::resource::asset_data> cached_output;
 
   /** @brief Recorded load_params call count; load_params is called synchronously. */
   mutable std::atomic<int> load_params_calls{ 0 };
@@ -199,8 +226,8 @@ public:
       co_await stdexec::starts_on(stdexec::inline_scheduler{}, stdexec::just());
     }
     observed->store(token.stop_requested());
-    co_return make_asset_data<cyberverse::resource::kind::mesh>(
-        cyberverse::resource::create_kind::recipe, 1, mesh_data_stub{ .vertex_count = 1 });
+    co_return make_asset_data<cyberverse::resource::kind::mesh>(cyberverse::resource::create_kind::recipe,
+                                                                mesh_data_stub{ .vertex_count = 1 });
   }
 
   [[nodiscard]] std::expected<std::shared_ptr<const void>, std::error_code>
@@ -236,8 +263,8 @@ public:
       co_await stdexec::starts_on(stdexec::inline_scheduler{}, stdexec::just());
     }
     stop_observed->store(token.stop_requested());
-    co_return make_asset_data<cyberverse::resource::kind::mesh>(
-        cyberverse::resource::create_kind::recipe, 1, mesh_data_stub{ .vertex_count = 2 });
+    co_return make_asset_data<cyberverse::resource::kind::mesh>(cyberverse::resource::create_kind::recipe,
+                                                                mesh_data_stub{ .vertex_count = 2 });
   }
 
   [[nodiscard]] std::expected<std::shared_ptr<const void>, std::error_code>
@@ -274,8 +301,8 @@ public:
         values.push_back(data);
       }
     }
-    co_return make_asset_data<cyberverse::resource::kind::mesh>(
-        cyberverse::resource::create_kind::recipe, 1, mesh_data_stub{ .vertex_count = 3 });
+    co_return make_asset_data<cyberverse::resource::kind::mesh>(cyberverse::resource::create_kind::recipe,
+                                                                mesh_data_stub{ .vertex_count = 3 });
   }
 
   [[nodiscard]] std::expected<std::shared_ptr<const void>, std::error_code>
@@ -436,8 +463,8 @@ static_assert(!std::has_virtual_destructor_v<asset_data>);
 static_assert(!std::is_copy_constructible_v<asset_data>);
 static_assert(!std::is_move_constructible_v<asset_data>);
 static_assert(std::is_same_v<asset_data_impl_type_t<kind::mesh>, resource_model_test::mesh_data_stub>);
-static_assert(std::is_same_v<decltype(make_asset_data<kind::mesh>(
-                                 create_kind::manual, 0, std::declval<resource_model_test::mesh_data_stub>())),
+static_assert(std::is_same_v<decltype(make_asset_data<kind::mesh>(create_kind::manual,
+                                                                  std::declval<resource_model_test::mesh_data_stub>())),
                              std::shared_ptr<asset_data>>);
 static_assert(
     std::is_same_v<decltype(std::declval<asset_data&>().cast<kind::mesh>()), resource_model_test::mesh_data_stub*>);
@@ -445,7 +472,6 @@ static_assert(std::is_same_v<decltype(std::declval<const asset_data&>().cast<kin
                              const resource_model_test::mesh_data_stub*>);
 static_assert(std::is_same_v<decltype(std::declval<const asset_data&>().kind()), kind>);
 static_assert(std::is_same_v<decltype(std::declval<const asset_data&>().create_by()), create_kind>);
-static_assert(std::is_same_v<decltype(std::declval<const asset_data&>().recipe_hash()), int>);
 // Asset data no longer records a publication generation; a changed value is
 // detected by shared_ptr identity in manager::compute_updates.
 static_assert(!ExposesGeneration<asset_data>);
@@ -475,6 +501,7 @@ static_assert(std::ranges::input_range<recipe_node::dependency_map>);
 static_assert(std::ranges::input_range<recipe_node::node_set>);
 static_assert(std::is_same_v<decltype(std::declval<const recipe_node&>().dependency(std::declval<std::string_view>())),
                              recipe_node*>);
+static_assert(std::is_same_v<decltype(std::declval<const recipe_node&>().revision()), revision_type>);
 
 // A recipe graph is a fixed node registry: build_sub_graph returns a separate
 // owned graph, so the graph itself never moves and its node addresses stay
@@ -508,6 +535,8 @@ static_assert(
     std::is_same_v<decltype(std::declval<recipe_graph&>().merge_sub_graph(std::declval<const recipe_graph&>())), bool>);
 static_assert(std::is_same_v<decltype(std::declval<const recipe_graph&>().size()), std::size_t>);
 static_assert(std::is_same_v<decltype(std::declval<const recipe_graph&>().edge_count()), std::size_t>);
+static_assert(std::is_same_v<decltype(std::declval<const recipe_graph&>().revision()), revision_type>);
+static_assert(std::is_same_v<decltype(std::declval<recipe_graph&>().advance_revision()), void>);
 
 static_assert(std::is_same_v<decltype(std::declval<recipe_graph&>().add_node(
                                  std::declval<uri>(), std::declval<std::shared_ptr<const recipe_definition>>())),
@@ -729,6 +758,7 @@ static_assert(
     std::is_same_v<decltype(std::declval<const manager&>().get(std::declval<uri>())), std::shared_ptr<asset_data>>);
 static_assert(std::is_same_v<decltype(std::declval<const manager&>().asset_contains(std::declval<uri>())), bool>);
 static_assert(std::is_same_v<decltype(std::declval<const manager&>().asset_generation()), generation_type>);
+static_assert(std::is_same_v<decltype(std::declval<const manager&>().recipe_revision()), revision_type>);
 static_assert(
     std::is_same_v<decltype(std::declval<const manager&>().asset_use_count(std::declval<uri>())), std::size_t>);
 static_assert(!HasManagerContains<manager>);
@@ -810,15 +840,15 @@ TEST_CASE("create_kind has stable canonical names", "[resource][model]") {
   REQUIRE(to_string(create_kind::manual) == "manual");
   REQUIRE(to_string(create_kind::recipe) == "recipe");
   REQUIRE(initial_generation == generation_type{ 0 });
+  REQUIRE(initial_revision == revision_type{ 0 });
 }
 
 TEST_CASE("make_asset_data stores one typed immutable value", "[resource][model]") {
   auto mesh =
-      make_asset_data<kind::mesh>(create_kind::manual, 0, resource_model_test::mesh_data_stub{ .vertex_count = 12 });
+      make_asset_data<kind::mesh>(create_kind::manual, resource_model_test::mesh_data_stub{ .vertex_count = 12 });
   REQUIRE(mesh != nullptr);
   REQUIRE(mesh->kind() == kind::mesh);
   REQUIRE(mesh->create_by() == create_kind::manual);
-  REQUIRE(mesh->recipe_hash() == 0);
 
   auto* typed = mesh->cast<kind::mesh>();
   REQUIRE(typed != nullptr);
@@ -832,12 +862,12 @@ TEST_CASE("make_asset_data stores one typed immutable value", "[resource][model]
   REQUIRE(read_only.cast<kind::mesh>() == typed);
   REQUIRE(read_only.cast<kind::texture>() == nullptr);
 
-  // The recipe hash is a placeholder carried verbatim. A publication pass
+  // Recipe-created values carry only their creation origin; recipe identity
+  // lives on the graph node revision, not on asset_data. A publication pass
   // identifies the value by shared_ptr identity, not by a stored generation.
-  auto recipe_mesh = make_asset_data<kind::mesh>(
-      create_kind::recipe, 0x1234, resource_model_test::mesh_data_stub{ .vertex_count = 3 });
+  auto recipe_mesh =
+      make_asset_data<kind::mesh>(create_kind::recipe, resource_model_test::mesh_data_stub{ .vertex_count = 3 });
   REQUIRE(recipe_mesh->create_by() == create_kind::recipe);
-  REQUIRE(recipe_mesh->recipe_hash() == 0x1234);
   REQUIRE(recipe_mesh != mesh);
 }
 
@@ -1384,7 +1414,7 @@ TEST_CASE("load_plan stores a validated closure", "[resource][model]") {
   REQUIRE(sub_graph->add_dependency(target_uri, "input", input_uri));
 
   const std::shared_ptr<asset_data> input_value =
-      make_asset_data<kind::texture>(create_kind::manual, 0, resource_model_test::texture_data_stub{ .width = 4 });
+      make_asset_data<kind::texture>(create_kind::manual, resource_model_test::texture_data_stub{ .width = 4 });
 
   load_plan plan{ std::move(sub_graph),
                   load_plan::uri_set{ target_uri },
@@ -1434,7 +1464,7 @@ TEST_CASE("load_plan rejects malformed plans", "[resource][model]") {
       &resource_model_test::test_producer(),
       res_desc::producer{ .id = "texture.decode", .version = 1, .params = {} });
   const std::shared_ptr<asset_data> input_value =
-      make_asset_data<kind::texture>(create_kind::manual, 0, resource_model_test::texture_data_stub{ .width = 4 });
+      make_asset_data<kind::texture>(create_kind::manual, resource_model_test::texture_data_stub{ .width = 4 });
 
   const auto make_sub_graph = [&]() {
     auto graph = std::make_unique<recipe_graph>();
@@ -1648,6 +1678,65 @@ TEST_CASE("manager acquire does not reload a published asset", "[resource][model
   REQUIRE(owner.get(target) != nullptr);
 }
 
+TEST_CASE("compute_updates ignores recipe revision when the asset pointer is unchanged", "[resource][model]") {
+  resource_model_test::ensure_default_scheduler();
+
+  auto producers = resource_model_test::make_producer_map();
+  auto* mesh_producer = static_cast<resource_model_test::producer_stub*>(producers["mesh.decode"].get());
+  mesh_producer->reuse_output = true;
+  manager owner{ std::move(producers) };
+
+  const std::string text = "@mesh/cyberverse-engine/revision_vs_asset_pointer";
+  const uri target = must_make_uri(text);
+  res_desc::recipe desc = resource_model_test::make_recipe(text);
+
+  auto first = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
+  REQUIRE(first.is_attached());
+  REQUIRE(first.wait());
+  REQUIRE(first.value().has_value());
+  const std::shared_ptr<asset_data> published = owner.get(target);
+  REQUIRE(published != nullptr);
+  REQUIRE(owner.recipe_revision() == initial_revision + 1);
+  REQUIRE(owner.asset_generation() == initial_generation + 1);
+
+  // Start tracking the published value before the revision-only commit.
+  asset_set set{ owner };
+  auto load = set.acquire(target);
+  REQUIRE(load.is_attached());
+  REQUIRE(load.wait());
+  REQUIRE(load.value().has_value());
+  REQUIRE(set.get(target) == nullptr);
+  const asset_set::update_result initial = set.update();
+  REQUIRE(initial.updated);
+  REQUIRE(set.get(target) == published);
+
+  // Re-submitting the same definition executes the producer again. The producer
+  // returns the first value pointer, so the recipe graph advances but the
+  // published asset value is pointer-identical.
+  auto second = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
+  REQUIRE(second.is_attached());
+  REQUIRE(second.wait());
+  REQUIRE(second.value().has_value());
+  REQUIRE(mesh_producer->execute_calls.load() == 2);
+  REQUIRE(owner.get(target) == published);
+  REQUIRE(owner.recipe_revision() == initial_revision + 2);
+  REQUIRE(owner.asset_generation() == initial_generation + 2);
+
+  // compute_updates compares asset pointers, not recipe revisions. The graph
+  // revision moved, but the held value is still the current published value.
+  const std::unordered_map<uri, std::shared_ptr<asset_data>> held{ { target, published } };
+  const manager::updates_diff diff = owner.compute_updates(held);
+  REQUIRE(diff.updated.empty());
+  REQUIRE(diff.generation == owner.asset_generation());
+
+  // asset_set follows the same contract and records the new asset generation;
+  // it does not treat the graph revision as an asset-data change.
+  const asset_set::update_result result = set.update();
+  REQUIRE_FALSE(result.updated);
+  REQUIRE(result.generation == owner.asset_generation());
+  REQUIRE(set.get(target) == published);
+}
+
 TEST_CASE("manager acquire reports an unknown recipe", "[resource][model]") {
   manager owner{ resource_model_test::make_producer_map() };
   const uri target = must_make_uri("@mesh/cyberverse-engine/acquire_unknown");
@@ -1805,7 +1894,7 @@ TEST_CASE("manager compute_updates compares held asset data pointers", "[resourc
   // reported as changed with a null current value. A null held value for an
   // untracked URI stays unchanged.
   const auto held_data =
-      make_asset_data<kind::mesh>(create_kind::manual, 0, resource_model_test::mesh_data_stub{ .vertex_count = 1 });
+      make_asset_data<kind::mesh>(create_kind::manual, resource_model_test::mesh_data_stub{ .vertex_count = 1 });
   held_map.insert_or_assign(tracked_uri, held_data);
   const manager::updates_diff changed = owner.compute_updates(held_map);
   REQUIRE(changed.generation == owner.asset_generation());
@@ -2324,6 +2413,7 @@ TEST_CASE("recipe_graph builds dependency closures and merges candidates", "[res
 
   // Merging a graph into itself is a no-op that keeps the graph intact.
   REQUIRE(merge_target.merge_sub_graph(merge_target));
+  REQUIRE(merge_target.revision() == initial_revision);
   REQUIRE(merge_target.edge_count() == 2);
 
   recipe_graph candidate;
@@ -2336,6 +2426,62 @@ TEST_CASE("recipe_graph builds dependency closures and merges candidates", "[res
   REQUIRE(merge_target.find(a)->dependencies().at("d")->uri() == d);
   REQUIRE(merge_target.find(c)->dependencies().at("a")->uri() == a);
   REQUIRE(merge_target.find(d) != nullptr);
+}
+
+TEST_CASE("recipe_graph assigns graph-local revisions on merge", "[resource][model]") {
+  auto make_definition = [](uri target) {
+    return std::make_shared<const recipe_definition>(
+        target,
+        target.kind(),
+        res_desc::recipe_role::intermediate,
+        std::vector<recipe_definition::dependency_type>{},
+        &resource_model_test::test_producer(),
+        res_desc::producer{ .id = "test.produce",
+                            .version = 1,
+                            .params = res_desc::producer_params{
+                                resource_model_test::producer_params_stub{ .format = 1, .label = "revision" } } });
+  };
+
+  const uri a = must_make_uri("@texture/cyberverse-engine/revision_a");
+  const uri b = must_make_uri("@texture/cyberverse-engine/revision_b");
+  const uri c = must_make_uri("@texture/cyberverse-engine/revision_c");
+
+  recipe_graph target;
+  recipe_node& target_a = target.add_node(a, make_definition(a));
+  recipe_node& target_b = target.add_node(b, make_definition(b));
+  REQUIRE(target.revision() == initial_revision);
+  REQUIRE(target_a.revision() == initial_revision);
+  REQUIRE(target_b.revision() == initial_revision);
+
+  // The candidate carries its own revisions; the target must ignore them and
+  // stamp every source node with the target graph's next revision.
+  recipe_graph candidate;
+  (void)candidate.add_node(a, make_definition(a));
+  candidate.advance_revision();
+  candidate.advance_revision();
+  recipe_node& candidate_c = candidate.add_node(c, make_definition(c));
+  REQUIRE(candidate.revision() == initial_revision + 2);
+  REQUIRE(candidate_c.revision() == initial_revision + 2);
+
+  REQUIRE(target.merge_sub_graph(candidate));
+  REQUIRE(target.revision() == initial_revision); // merge does not advance
+  REQUIRE(target.find(a)->revision() == initial_revision + 1);
+  REQUIRE(target.find(c)->revision() == initial_revision + 1);
+  REQUIRE(target.find(b)->revision() == initial_revision);
+  REQUIRE(candidate.revision() == initial_revision + 2);
+  REQUIRE(candidate.find(c)->revision() == initial_revision + 2);
+
+  target.advance_revision();
+  REQUIRE(target.revision() == initial_revision + 1);
+  REQUIRE(target.find(a)->revision() == target.revision());
+  REQUIRE(target.find(c)->revision() == target.revision());
+  REQUIRE(target.find(b)->revision() < target.revision());
+
+  // A detached subgraph starts a new revision lineage; source revisions are not
+  // copied across graph objects.
+  const auto closure = target.build_sub_graph(std::array{ a });
+  REQUIRE(closure->revision() == initial_revision);
+  REQUIRE(closure->find(a)->revision() == initial_revision);
 }
 
 TEST_CASE("recipe_graph rejects cyclic merges without changing the graph", "[resource][model]") {
@@ -2365,8 +2511,15 @@ TEST_CASE("recipe_graph rejects cyclic merges without changing the graph", "[res
   (void)candidate.add_node(a);
   (void)candidate.add_node(b, make_definition(b));
   REQUIRE(candidate.add_dependency(b, "a", a));
+  candidate.advance_revision();
 
+  const revision_type target_revision = target.revision();
+  const revision_type a_revision = target.find(a)->revision();
+  const revision_type b_revision = target.find(b)->revision();
   REQUIRE_FALSE(target.merge_sub_graph(candidate));
+  REQUIRE(target.revision() == target_revision);
+  REQUIRE(target.find(a)->revision() == a_revision);
+  REQUIRE(target.find(b)->revision() == b_revision);
   REQUIRE(target.find(a)->dependencies().size() == 1);
   REQUIRE(target.find(a)->dependencies().begin()->second->uri() == b);
   REQUIRE(target.find(b)->dependencies().empty());
@@ -2377,9 +2530,9 @@ TEST_CASE("asset_slot_set publishes values and advances generation", "[resource]
   const uri target = must_make_uri("@texture/cyberverse-engine/slot_publish_target");
 
   auto first =
-      make_asset_data<kind::texture>(create_kind::manual, 0, resource_model_test::texture_data_stub{ .width = 8 });
+      make_asset_data<kind::texture>(create_kind::manual, resource_model_test::texture_data_stub{ .width = 8 });
   auto second =
-      make_asset_data<kind::texture>(create_kind::manual, 0, resource_model_test::texture_data_stub{ .width = 16 });
+      make_asset_data<kind::texture>(create_kind::manual, resource_model_test::texture_data_stub{ .width = 16 });
 
   REQUIRE(slots.generation() == initial_generation);
   slots.publish(target, first);
@@ -2412,6 +2565,7 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
     producers["mesh.decode"] = std::move(failing);
     manager owner{ std::move(producers) };
     resource_model_test::ensure_default_scheduler();
+    REQUIRE(owner.recipe_revision() == initial_revision);
 
     res_desc::recipe desc = resource_model_test::make_recipe(null_text);
     auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
@@ -2420,6 +2574,7 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
     REQUIRE_FALSE(handle.value().has_value());
     REQUIRE(owner.get(must_make_uri(null_text)) == nullptr);
     REQUIRE(owner.asset_generation() == initial_generation);
+    REQUIRE(owner.recipe_revision() == initial_revision);
   }
 
   {
@@ -2430,6 +2585,7 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
     producers["mesh.decode"] = std::move(failing);
     manager owner{ std::move(producers) };
     resource_model_test::ensure_default_scheduler();
+    REQUIRE(owner.recipe_revision() == initial_revision);
 
     res_desc::recipe desc = resource_model_test::make_recipe(throw_text);
     auto handle = owner.spawn_upsert_recipe(std::span<const res_desc::recipe>{ &desc, 1 });
@@ -2438,6 +2594,7 @@ TEST_CASE("producer execution failures do not commit graph or publish data", "[r
     REQUIRE_FALSE(handle.value().has_value());
     REQUIRE(owner.get(must_make_uri(throw_text)) == nullptr);
     REQUIRE(owner.asset_generation() == initial_generation);
+    REQUIRE(owner.recipe_revision() == initial_revision);
   }
 
   {
@@ -2481,6 +2638,7 @@ TEST_CASE("manager load cancellation leaves the graph and generation unchanged",
 
   manager owner{ std::move(producers) };
   resource_model_test::ensure_default_scheduler();
+  REQUIRE(owner.recipe_revision() == initial_revision);
 
   const std::string text = "@mesh/cyberverse-engine/cancel_target";
   res_desc::recipe desc = resource_model_test::make_recipe(text);
@@ -2497,6 +2655,7 @@ TEST_CASE("manager load cancellation leaves the graph and generation unchanged",
   CHECK(handle.value().error() == std::make_error_code(std::errc::operation_canceled));
   CHECK(owner.get(must_make_uri(text)) == nullptr);
   CHECK(owner.asset_generation() == initial_generation);
+  CHECK(owner.recipe_revision() == initial_revision);
   CHECK(observed->load());
 }
 

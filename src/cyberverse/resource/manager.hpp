@@ -255,7 +255,12 @@ public:
 
   /** @brief Difference between caller-held asset data and current values. */
   struct updates_diff {
-    /** @brief Generation observed together with the changed values. */
+    /**
+     * @brief Asset-table generation observed with the changed values.
+     *
+     * This is the published asset-data epoch, not the recipe-graph revision;
+     * recipe revision is queried separately through `recipe_revision()`.
+     */
     generation_type generation = initial_generation;
     /**
      * @brief Changed entries keyed by URI; null means no current data.
@@ -284,6 +289,13 @@ public:
    * only for the changed entries. The input range is traversed once and is never
    * copied or materialized: callers such as `asset_set` can pass their own
    * URI-to-asset-data map directly.
+   *
+   * Recipe revision is deliberately not part of this diff. Revision versions
+   * the graph and lives on `detail::recipe_node`; it is not stored on
+   * `asset_data` and is not comparable with an asset pointer. A commit can
+   * advance the graph revision while publishing the same value pointer, and an
+   * acquire commit can publish new values without changing the revision, so
+   * consumers that also need the graph epoch must read `recipe_revision()`.
    *
    * @tparam Range Input range whose elements are convertible to
    *         `std::pair<uri, std::shared_ptr<asset_data>>`; URIs should be
@@ -417,6 +429,22 @@ public:
    * @return Manager generation; `initial_generation` before any publication
    */
   [[nodiscard]] generation_type asset_generation() const noexcept { return state_.slots.generation(); }
+
+  /**
+   * @brief Revision of the committed recipe graph.
+   *
+   * The value starts at `initial_revision`. A successful update commit merges
+   * its plan subgraph and advances this revision exactly once; acquire commits,
+   * failed loads, and cancellations do not change it. The value is graph-local:
+   * it describes this manager's recipe graph only, cannot be compared with another
+   * manager's revision, and is not a content identity.
+   *
+   * @return Committed recipe-graph revision
+   */
+  [[nodiscard]] revision_type recipe_revision() const {
+    std::shared_lock lock(state_.mutex);
+    return state_.graph.revision();
+  }
 
   /**
    * @brief Number of assets currently tracked by the manager.

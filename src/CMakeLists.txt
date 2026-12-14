@@ -5,7 +5,7 @@ add_library(cyberverse::resource::static_lib ALIAS cyberverse_resource_static_li
 
 target_include_directories(cyberverse_resource_static_lib PUBLIC ../src)
 
-# URI layer plus the design-stage data model API. `detail/asset_slot` is
+# URI layer plus the data model API. `detail/asset_slot` is
 # internal; `asset_data` is the immutable typed value, `asset_lease` is the
 # multi-URI demand lease, `manager.cpp` holds the manager
 # acquire/observation code, `asset_lease.cpp` the lease bookkeeping,

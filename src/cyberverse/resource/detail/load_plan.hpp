@@ -60,6 +60,10 @@ namespace detail {
  * `load_order()` and the pinned inputs; commit is still a separate coordinator
  * transaction. It is not synchronized, but concurrent reads of a fully
  * constructed plan are safe.
+ *
+ * The owned subgraph is a detached snapshot: its nodes start at the new graph's
+ * `initial_revision`, and their revisions are not compared with the committed
+ * graph. The commit target stamps the nodes it writes with its own revision.
  */
 class load_plan {
 public:

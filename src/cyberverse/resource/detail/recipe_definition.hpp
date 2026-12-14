@@ -35,8 +35,7 @@ namespace detail {
  * - it stores an explicit output `resource::kind`;
  * - its dependencies carry a producer input name and are sorted by exact URI
  *   text;
- * - it never owns a source, priority, cache weight, recipe hash, or
- *   fingerprint.
+ * - it never owns a source, priority, cache weight, or fingerprint.
  *
  * A definition stores both the resolved, non-owning `producer_base*` selected
  * by the import layer and the original producer descriptor (id/version/params).

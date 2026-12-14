@@ -433,18 +433,25 @@ std::error_code load_coordinator::commit_plan(const load_job& job) {
   // TODO(transaction): commit is not atomic. `merge_sub_graph` mutates the graph
   // before publication and gives only the basic guarantee: a `bad_alloc` while
   // it removes old edges or installs new nodes/edges can leave a partially
-  // merged graph. Publication is the second half of the same transaction and can
-  // also fail after some slots were already replaced. In both cases the
-  // generation is not advanced and the handle reports `not_enough_memory`, but
-  // nothing rolls the graph, slots, or generation back. Completing this needs a
-  // staged merge/publication applied atomically (or rolled back on failure)
-  // before generation advancement.
+  // merged graph. The graph revision is advanced immediately after a successful
+  // merge, so a later publication failure leaves the graph and its revision
+  // changed while the asset generation is not advanced. Publication is the
+  // second half of the same transaction and can also fail after some slots were
+  // already replaced. Completing this needs a staged merge/publication applied
+  // atomically (or rolled back on failure) before revision/generation
+  // advancement.
   // Graph merge is the structural commit. Validation above happens first so a
   // bad publication set cannot leave the graph changed. Only an update changes
   // definitions/topology; an acquire plan was derived from the committed graph
   // and publishes values without merging that graph back into itself.
-  if (job.request.kind == load_request_kind::update && !state_.graph.merge_sub_graph(plan->sub_graph())) {
-    return std::make_error_code(std::errc::invalid_argument);
+  if (job.request.kind == load_request_kind::update) {
+    if (!state_.graph.merge_sub_graph(plan->sub_graph())) {
+      return std::make_error_code(std::errc::invalid_argument);
+    }
+    // The merge stamped every node it wrote with revision() + 1. Advance the
+    // graph to that same value so updated nodes compare equal to the graph
+    // revision; acquire commits never touch graph revision.
+    state_.graph.advance_revision();
   }
 
   if (result.values.empty()) {

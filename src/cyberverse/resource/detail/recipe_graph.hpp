@@ -39,9 +39,11 @@ class recipe_definition;
  * `load_plan`; a snapshot is simply a `const recipe_graph` reached through
  * `std::unique_ptr`, so the type has no subgraph-specific state today.
  *
- * Revisions and content hashes are deliberately absent. Recipe identity
- * (hash vs revision) is still undecided, so adding, removing, or replacing an
- * edge only updates the adjacency views and `edge_count()`.
+ * A graph owns a monotonic, graph-local revision. The revision is stamped onto
+ * every node written by `merge_sub_graph()` and is advanced by
+ * `advance_revision()` after a successful update commit. It is not a content
+ * identity and cannot be compared across graphs. Adding or removing an edge
+ * outside a merge updates only the adjacency views and `edge_count()`.
  *
  * API stability: node erasure is still declared only. Dependency-closure
  * extraction (`build_sub_graph`) and candidate merging (`merge_sub_graph`) are
@@ -70,10 +72,34 @@ public:
   ~recipe_graph() = default;
 
   /**
+   * @brief Graph-local revision of the last committed merge.
+   *
+   * The value starts at `initial_revision`. `merge_sub_graph()` stamps the
+   * nodes it writes with `revision() + 1`; `advance_revision()` then moves the
+   * graph to that value after a successful update commit. A revision is
+   * meaningful only inside this graph.
+   *
+   * @return Graph revision
+   */
+  [[nodiscard]] revision_type revision() const noexcept { return revision_; }
+
+  /**
+   * @brief Advance the graph revision by one.
+   *
+   * Called by the update commit after a successful `merge_sub_graph()`.
+   * The graph owns no synchronization; the manager state lock serializes it.
+   * Do not call this without a preceding successful merge: the next merge would
+   * reuse the same stamped value instead of producing a new one.
+   */
+  void advance_revision() noexcept { ++revision_; }
+
+  /**
    * @brief Find or create the node for @p target.
    *
    * Adding the same URI again returns the already-owned node without changing
-   * the graph. The returned address stays stable for the graph's lifetime.
+   * the graph. A newly created node is stamped with the current graph
+   * revision; the graph revision itself is not advanced. The returned address
+   * stays stable for the graph's lifetime.
    *
    * @param target URI whose asset the recipe builds; must be valid
    * @return Stable reference to the node for @p target
@@ -86,6 +112,7 @@ public:
     auto node = nodes_.find(target);
     if (node == nodes_.end()) {
       std::unique_ptr<recipe_node> created{ new recipe_node{ target } };
+      created->revision_ = revision_;
       node = nodes_.try_emplace(target, std::move(created)).first;
     }
     return *node->second;
@@ -96,9 +123,11 @@ public:
    *
    * When the node does not exist it is created with the definition. When it
    * already exists, only its definition payload is replaced; the node's
-   * dependency and dependent edges are left untouched. This is a low-level
-   * payload attachment used while building a candidate graph, not the future
-   * recipe-update path (which must also propagate dependency changes).
+   * dependency and dependent edges are left untouched. The created or replaced
+   * node is stamped with the current graph revision; the graph revision is not
+   * advanced. This is a low-level payload attachment used while building a
+   * candidate graph; the commit path is `merge_sub_graph()` plus
+   * `advance_revision()`.
    *
    * @param target URI whose asset the definition builds
    * @param definition Immutable recipe content; must be non-null and target
@@ -175,8 +204,9 @@ public:
    *
    * Both nodes must already exist in this graph. The edge means "the recipe of
    * @p dependent consumes the recipe of @p dependency as input @p name".
-   * Success updates both adjacency views and increments `edge_count()`; there
-   * is no revision bump.
+   * Success updates both adjacency views and increments `edge_count()`. It does
+   * not change node or graph revisions; only `merge_sub_graph()` plus
+   * `advance_revision()` does.
    *
    * Returns false without changing the graph when either URI is missing, the
    * name is empty, the dependent already has an edge with that name, the
@@ -229,8 +259,10 @@ public:
    * dependency of a copied node is also copied.
    *
    * The returned graph is a separate object owned by the caller, so it never
-   * aliases the node storage of the source graph. `load_plan` stores it as a
-   * `unique_ptr<const recipe_graph>` snapshot.
+   * aliases the node storage of the source graph. It starts at
+   * `initial_revision`; revisions of the source graph and its nodes are **not**
+   * copied. `load_plan` stores it as a `unique_ptr<const recipe_graph>`
+   * snapshot, and a later merge assigns revisions from the target graph.
    *
    * @param roots URIs that must be present in the extracted graph
    * @return New owned graph containing the dependency closure; never null
@@ -249,6 +281,13 @@ public:
    * created on demand. If the resulting graph would contain a cycle, the whole
    * merge is rejected with no change and false is returned. @p other is not
    * consumed. Merging a graph into itself is a no-op that returns true.
+   *
+   * Revision assignment: every source node and every node created by this merge
+   * is stamped with `revision() + 1`; target-only nodes keep their old revision.
+   * Source-graph revisions are ignored. The graph revision itself is not
+   * advanced here; the update commit calls `advance_revision()` after a
+   * successful merge. A revision therefore records the last graph write of a
+   * node, not a semantic content diff.
    *
    * @param other Candidate graph to merge; normally a plan snapshot
    * @return True when the merge was applied; false when it was rejected
@@ -309,6 +348,9 @@ private:
 
   /** @brief Number of directed dependency edges. */
   std::size_t edge_count_ = 0;
+
+  /** @brief Graph-local revision of the last committed merge. */
+  revision_type revision_ = initial_revision;
 };
 
 } // namespace detail

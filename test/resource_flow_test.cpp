@@ -89,6 +89,7 @@ using cyberverse::resource::asset_data;
 using cyberverse::resource::asset_set;
 using cyberverse::resource::create_kind;
 using cyberverse::resource::initial_generation;
+using cyberverse::resource::initial_revision;
 using cyberverse::resource::kind;
 using cyberverse::resource::make_asset_data;
 using cyberverse::resource::manager;
@@ -133,7 +134,6 @@ public:
     const int length = decoded == nullptr ? 0 : decoded->length;
     const std::string tag = decoded == nullptr ? std::string{} : decoded->tag;
     co_return make_asset_data<kind::script>(create_kind::recipe,
-                                            1,
                                             resource_flow_test::script_payload{
                                                 .text = std::string(static_cast<std::size_t>(length), 's'),
                                                 .tag = std::move(tag),
@@ -204,7 +204,6 @@ public:
     const std::size_t source_size = source_payload == nullptr ? 0 : source_payload->text.size();
     const std::string source_tag = source_payload == nullptr ? std::string{} : source_payload->tag;
     co_return make_asset_data<kind::binary>(create_kind::recipe,
-                                            1,
                                             resource_flow_test::binary_payload{
                                                 .byte_count = source_size * static_cast<std::size_t>(factor),
                                                 .tag = tag + "-" + source_tag,
@@ -319,6 +318,7 @@ TEST_CASE("config upsert publishes values and acquire reuses them", "[resource][
   flow_producers producers = make_flow_producers();
   manager owner{ std::move(producers.map) };
   const flow_uris uris = make_flow_uris();
+  REQUIRE(owner.recipe_revision() == initial_revision);
 
   auto descriptions = load_flow_config(make_flow_config());
   auto update = owner.spawn_upsert_recipe(std::span<const recipe>{ descriptions });
@@ -326,6 +326,7 @@ TEST_CASE("config upsert publishes values and acquire reuses them", "[resource][
   REQUIRE(update.wait());
   REQUIRE(update.value().has_value());
   REQUIRE(owner.asset_generation() == initial_generation + 1);
+  REQUIRE(owner.recipe_revision() == initial_revision + 1);
   REQUIRE(producers.script->load_params_calls.load() == 1);
   REQUIRE(producers.pack->load_params_calls.load() == 1);
   REQUIRE(producers.script->execute_calls.load() == 1);
@@ -360,6 +361,7 @@ TEST_CASE("config upsert publishes values and acquire reuses them", "[resource][
   REQUIRE(load.value().has_value());
   REQUIRE(producers.pack->execute_calls.load() == 1);
   REQUIRE(owner.asset_generation() == published_generation);
+  REQUIRE(owner.recipe_revision() == initial_revision + 1);
   REQUIRE(owner.get(uris.pack) == packed);
 
   // The intermediate source is also already published; acquiring it is a no-op.
@@ -377,6 +379,7 @@ TEST_CASE("acquire before the config upsert fails, then succeeds after", "[resou
   flow_producers producers = make_flow_producers();
   manager owner{ std::move(producers.map) };
   const flow_uris uris = make_flow_uris();
+  REQUIRE(owner.recipe_revision() == initial_revision);
 
   // No provider is in flight, so acquire cannot wait for a future definition:
   // it completes with an unknown target and keeps the demand lease.
@@ -388,6 +391,7 @@ TEST_CASE("acquire before the config upsert fails, then succeeds after", "[resou
   REQUIRE(first.value().error() == std::make_error_code(std::errc::no_such_file_or_directory));
   REQUIRE(owner.get(uris.pack) == nullptr);
   REQUIRE(owner.asset_generation() == initial_generation);
+  REQUIRE(owner.recipe_revision() == initial_revision);
 
   auto descriptions = load_flow_config(make_flow_config());
   auto update = owner.spawn_upsert_recipe(std::span<const recipe>{ descriptions });
@@ -396,6 +400,7 @@ TEST_CASE("acquire before the config upsert fails, then succeeds after", "[resou
   REQUIRE(update.value().has_value());
   const auto published_generation = owner.asset_generation();
   REQUIRE(published_generation == initial_generation + 1);
+  REQUIRE(owner.recipe_revision() == initial_revision + 1);
 
   // The second acquire sees the published value and completes immediately.
   auto [again, second] = owner.acquire(uris.pack);
@@ -415,6 +420,7 @@ TEST_CASE("acquire defers behind an in-flight config upsert", "[resource][flow]"
   flow_producers producers = make_flow_producers(true);
   manager owner{ std::move(producers.map) };
   const flow_uris uris = make_flow_uris();
+  REQUIRE(owner.recipe_revision() == initial_revision);
 
   auto descriptions = load_flow_config(make_flow_config());
   auto update = owner.spawn_upsert_recipe(std::span<const recipe>{ descriptions });
@@ -436,6 +442,7 @@ TEST_CASE("acquire defers behind an in-flight config upsert", "[resource][flow]"
   REQUIRE(producers.pack->execute_calls.load() == 1);
   REQUIRE(owner.get(uris.pack) != nullptr);
   REQUIRE(owner.asset_generation() == initial_generation + 1);
+  REQUIRE(owner.recipe_revision() == initial_revision + 1);
 }
 
 TEST_CASE("asset_set follows a config load", "[resource][flow]") {
@@ -462,12 +469,27 @@ TEST_CASE("asset_set follows a config load", "[resource][flow]") {
   REQUIRE(update.wait());
   REQUIRE(update.value().has_value());
 
+  // The update commit advanced both the graph revision and the published-table
+  // generation. compute_updates must still detect the new value by pointer
+  // identity; revision is not an asset-data identity.
+  REQUIRE(owner.recipe_revision() == initial_revision + 1);
   const asset_set::update_result after = set.update();
   REQUIRE(after.updated);
   REQUIRE(after.loaded_count == 1);
   REQUIRE(after.missing_count == 0);
+  REQUIRE(after.generation == owner.asset_generation());
+  REQUIRE(after.generation == initial_generation + 1);
   REQUIRE(set.get(uris.pack) != nullptr);
   REQUIRE(set.get(uris.pack)->cast<kind::binary>()->byte_count == 12);
+
+  // Holding the just-published pointer is unchanged even though the revision
+  // advanced: asset updates are detected by shared_ptr identity.
+  const std::vector<std::pair<uri, std::shared_ptr<asset_data>>> held{
+    { uris.pack, set.get(uris.pack) },
+  };
+  const manager::updates_diff unchanged = owner.compute_updates(held);
+  REQUIRE(unchanged.updated.empty());
+  REQUIRE(unchanged.generation == after.generation);
 
   const asset_set::snapshot pinned = set.pin();
   REQUIRE(pinned.get(uris.pack) != nullptr);
@@ -480,7 +502,10 @@ TEST_CASE("asset_set follows a config load", "[resource][flow]") {
   REQUIRE(load.is_attached());
   REQUIRE(load.wait());
   REQUIRE(load.value().has_value());
-  REQUIRE(set.update().updated == false);
+  const asset_set::update_result repeat = set.update();
+  REQUIRE_FALSE(repeat.updated);
+  REQUIRE(repeat.generation == after.generation);
+  REQUIRE(owner.recipe_revision() == initial_revision + 1);
   REQUIRE(set.get(uris.pack) != nullptr);
   REQUIRE(producers.pack->execute_calls.load() == 1);
 }

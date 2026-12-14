@@ -108,7 +108,6 @@ struct asset_data_access {
    *
    * @param type Resource kind of the stored implementation
    * @param create_by How the value was created
-   * @param recipe_hash Caller integer metadata, or `0` when `create_by` is manual
    * @param impl Non-null owning pointer to the implementation value; the
    *        shared_ptr deleter must destroy the concrete type
    * @return Shared value; never null
@@ -117,7 +116,7 @@ struct asset_data_access {
    *      `asset_data_impl_type_t<type>` value.
    */
   [[nodiscard]] static std::shared_ptr<asset_data>
-  make(resource::kind type, create_kind create_by, int recipe_hash, std::shared_ptr<void> impl);
+  make(resource::kind type, create_kind create_by, std::shared_ptr<void> impl);
 };
 
 } // namespace detail
@@ -134,10 +133,10 @@ struct asset_data_access {
  * `cast<kind>()` accessor, so no raw `void*` ever escapes the API.
  *
  * Values are immutable in the sense that they are never rebound: kind, creation
- * origin, integer metadata, and the implementation value are fixed for the
- * object's lifetime. A recipe refresh produces a new `asset_data` and the previous
- * version stays alive while callers or pinned asset-set snapshots still hold
- * the `std::shared_ptr`.
+ * origin, and the implementation value are fixed for the object's lifetime. A
+ * recipe refresh produces a new `asset_data` and the previous version stays
+ * alive while callers or pinned asset-set snapshots still hold the
+ * `std::shared_ptr`.
  *
  * There is deliberately no generation stored on the value. A manager
  * publication assigns an epoch to its published table, and callers detect a
@@ -176,18 +175,6 @@ public:
    * @return Creation origin passed to `make_asset_data()`
    */
   [[nodiscard]] create_kind create_by() const noexcept { return create_by_; }
-
-  /**
-   * @brief Caller-supplied integer metadata retained for API compatibility.
-   *
-   * `0` means manual creation; recipe-created values may carry a caller-defined
-   * non-zero marker. This is not a content hash and no recipe hashing system is
-   * planned.
-   *
-   * @return Integer metadata, or `0` when `create_by()` is
-   *         `create_kind::manual`
-   */
-  [[nodiscard]] int recipe_hash() const noexcept { return recipe_hash_; }
 
   /**
    * @brief View the stored implementation as kind @p K.
@@ -229,14 +216,12 @@ private:
    *
    * @param type Resource kind of the stored implementation
    * @param create_by How the value was created
-   * @param recipe_hash Caller integer metadata, or `0` for manual data
    * @param impl Non-null owning pointer to the implementation value
    */
-  asset_data(resource::kind type, create_kind create_by, int recipe_hash, std::shared_ptr<void> impl) noexcept
-      : kind_(type), create_by_(create_by), recipe_hash_(recipe_hash), impl_(std::move(impl)) {
+  asset_data(resource::kind type, create_kind create_by, std::shared_ptr<void> impl) noexcept
+      : kind_(type), create_by_(create_by), impl_(std::move(impl)) {
     assert(type != resource::kind::undefined);
     assert(impl_ != nullptr);
-    assert(create_by_ == create_kind::recipe ? recipe_hash_ != 0 : recipe_hash_ == 0);
   }
 
   /** @brief Resource kind of the stored implementation. */
@@ -244,15 +229,6 @@ private:
 
   /** @brief How the value was created. */
   create_kind create_by_;
-
-  /**
-   * @brief Opaque caller-supplied integer metadata, or `0` for manual data.
-   *
-   * Assigned once at construction and never rebound. The value is retained as
-   * legacy metadata for API compatibility; it is not a content identity and no
-   * recipe hashing system is planned.
-   */
-  int recipe_hash_;
 
   /**
    * @brief Type-erased owning storage of the `asset_data_impl_type_t<kind>`
@@ -275,25 +251,19 @@ private:
  * rebuilding a resource always creates a new version rather than mutating an
  * existing one.
  *
- * The integer metadata is supplied by the caller: engine-created manual values
- * pass `0`, while recipe-created values may pass a caller-defined non-zero
- * marker. The factory never invents the value.
+ * Creation origin is the only caller-supplied provenance: manual values are
+ * created directly by code, while recipe values are produced by a recipe node.
+ * Recipe revisions belong to `detail::recipe_node`, not to `asset_data`.
  *
  * @tparam K Resource kind; `asset_data_impl_type<K>` must be specialized
  * @param create_by How the value is created
- * @param recipe_hash Caller-supplied integer metadata, or `0` when @p create_by
- *        is `create_kind::manual`
  * @param impl Implementation value stored in the object
  * @return New shared value; never null
- *
- * @pre `create_by == create_kind::recipe` implies `recipe_hash != 0`;
- *      otherwise `recipe_hash` must be `0`. This is asserted in debug builds.
  *
  * @throw std::bad_alloc When allocating the value or its storage fails
  */
 template <resource::kind K>
-[[nodiscard]] std::shared_ptr<asset_data>
-make_asset_data(create_kind create_by, int recipe_hash, asset_data_impl_type_t<K> impl) {
+[[nodiscard]] std::shared_ptr<asset_data> make_asset_data(create_kind create_by, asset_data_impl_type_t<K> impl) {
   static_assert(K != resource::kind::undefined, "make_asset_data requires a real resource kind");
   static_assert(std::is_object_v<asset_data_impl_type_t<K>>, "asset_data_impl_type_t<K> must be an object type");
   static_assert(std::is_move_constructible_v<asset_data_impl_type_t<K>>,
@@ -301,14 +271,12 @@ make_asset_data(create_kind create_by, int recipe_hash, asset_data_impl_type_t<K
 
   auto storage = std::make_shared<asset_data_impl_type_t<K>>(std::move(impl));
   std::shared_ptr<void> erased = storage;
-  return detail::asset_data_access::make(K, create_by, recipe_hash, std::move(erased));
+  return detail::asset_data_access::make(K, create_by, std::move(erased));
 }
 
-inline std::shared_ptr<asset_data> detail::asset_data_access::make(resource::kind type,
-                                                                   create_kind create_by,
-                                                                   int recipe_hash,
-                                                                   std::shared_ptr<void> impl) {
-  return std::shared_ptr<asset_data>{ new asset_data{ type, create_by, recipe_hash, std::move(impl) } };
+inline std::shared_ptr<asset_data>
+detail::asset_data_access::make(resource::kind type, create_kind create_by, std::shared_ptr<void> impl) {
+  return std::shared_ptr<asset_data>{ new asset_data{ type, create_by, std::move(impl) } };
 }
 
 } // namespace resource
