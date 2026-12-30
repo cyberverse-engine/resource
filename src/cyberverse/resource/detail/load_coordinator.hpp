@@ -19,6 +19,7 @@
 #include <optional>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
 
 #include <stdexec/execution.hpp>
 
@@ -91,9 +92,10 @@ namespace detail {
  * submitting work. The destructor requests stop for every active job, closes
  * the coordinator's `task_scope`, and joins all in-flight jobs; it blocks, so it
  * must not run on a worker of that same pool. `scheduler::close()` cancels and
- * joins every child scope before releasing the pool, so the manager may outlive
- * the scheduler object; destroying the manager concurrently with `close()` is
- * still not allowed.
+ * joins every child scope before releasing the pool while holding a strong
+ * reference to each live scope state. The manager may outlive the scheduler
+ * object, and its destruction may run concurrently with `close()`; both paths
+ * drain the same shared scope and serialize their joins.
  */
 class load_coordinator {
 public:
@@ -111,10 +113,11 @@ public:
    * registry: every definition carries the resolved non-owning producer pointer.
    *
    * @param state Manager state containing the graph, slots, and state lock
+   * @param anchor_slots Manager-owned table receiving terminal URI versions
    *
    * @pre @p state outlives this coordinator
    */
-  explicit load_coordinator(manager::state& state);
+  explicit load_coordinator(manager::state& state, std::shared_ptr<slot_table> anchor_slots);
 
   load_coordinator(const load_coordinator&) = delete;
   load_coordinator(load_coordinator&&) = delete;
@@ -185,14 +188,20 @@ public:
    *
    * @return Number of admitted jobs awaiting execution completion
    */
-  [[nodiscard]] std::size_t active_count() const noexcept;
+  [[nodiscard]] std::size_t active_count() const noexcept {
+    std::lock_guard lock(mutex_);
+    return active_.size();
+  }
 
   /**
    * @brief Whether at least one request is waiting.
    *
    * @return True when the pending queue is non-empty
    */
-  [[nodiscard]] bool has_pending() const noexcept;
+  [[nodiscard]] bool has_pending() const noexcept {
+    std::lock_guard lock(mutex_);
+    return !pending_.empty();
+  }
 
 private:
   /** @brief Completion state shared by the coordinator and caller handle. */
@@ -225,7 +234,9 @@ private:
    * @param completion Completion state to update; must be non-null
    * @param result Expected success or validation/execution error
    */
-  static void complete(const std::shared_ptr<completion_state_type>& completion, load_result_type result);
+  static void complete(const std::shared_ptr<completion_state_type>& completion, load_result_type result) {
+    completion->set_value(std::move(result));
+  }
 
   /**
    * @brief Spawn the wavefront execution task for one admitted job.
@@ -245,6 +256,9 @@ private:
 
   /** @brief Manager state shared with the manager facade. */
   manager::state& state_;
+
+  /** @brief Terminal/bindless slot table owned by the manager. */
+  std::shared_ptr<slot_table> anchor_slots_;
 
   /** @brief Protects @c pending_ and @c active_. */
   mutable std::mutex mutex_;

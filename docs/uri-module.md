@@ -12,11 +12,12 @@
 | --- | --- |
 | `src/cyberverse/resource/uri.hpp` | `uri` handle、`make_uri` / `must_make_uri`、字面量注册模板、`uri_registry_size`、`std::hash<uri>`、内联 `operator<<` |
 | `src/cyberverse/resource/uri_literal.hpp` | `detail::fixed_string`、`uri_literal<Text>`、`_uri` 字面量 |
-| `src/cyberverse/resource/uno.hpp` | `uno = std::uint32_t` 与保留值 `no_uno` |
+| `src/cyberverse/resource/types.hpp` | `uno = std::uint32_t` 与保留值 `no_uno` |
 | `src/cyberverse/resource/kind.hpp` | kind 枚举、`all_kinds`、`kind_from_string`、`to_string`、内联 `operator<<` |
 | `src/cyberverse/resource/error.hpp` / `error.cpp` | `errc`、`error_category()`、`make_error_code` |
 | `src/cyberverse/resource/detail/uri_syntax.hpp` | 无分配的 constexpr 解析器，运行时和字面量共用 |
-| `src/cyberverse/resource/uri.cpp` | 分片注册表、文本索引、uno 分配和 handle 访问器 |
+| `src/cyberverse/resource/detail/uri_parts.hpp` | 注册表内部不可变 URI 载荷；供 handle 内联 accessor 使用 |
+| `src/cyberverse/resource/uri.cpp` | 分片注册表、文本索引和 uno 分配 |
 
 全部编进核心 target `cyberverse::resource::static_lib`；identity 层不依赖 runtime、Boost 或其它 Cyberverse 模块。
 
@@ -37,7 +38,7 @@
 
 `kind` API：
 
-- `kind` 枚举（append-only）：`undefined = 0`；渲染 kind `pso`/`srb`/`texture`/`cpu_buffer`/`gpu_buffer`；通用 kind `mesh`/`material`/`shader`/`audio`/`scene`/`animation`/`font`/`script`/`config`/`text`/`binary`。
+- `kind` 枚举（连续编号）：`undefined = 0`、`shader_binding_layout = 1`；engine kind `shader_binding_layout`/`texture`/`cpu_buffer`/`gpu_buffer`（`cpu_buffer` 由 resource 定义；GPU-backed kinds 由 render-core 实现）；通用 kind `mesh`/`material`/`shader`/`audio`/`scene`/`animation`/`font`/`script`/`config`/`text`/`binary`；`graphics_pipeline` 和 `compute_pipeline` 追加在 `binary` 之后，用于区分两种 pipeline asset。旧名称 `pso` 仍不被接受；目录没有保留值间隙。
 - `all_kinds`、`kind_count`、`is_valid(kind)`、`to_string(kind)`、`kind_from_string(std::string_view)`、`operator<<`。
 - `kind_from_string` 精确匹配 lower-case 名；`"undefined"` 可解析但不被 URI 解析器接受。
 
@@ -75,7 +76,7 @@ struct uri_parts {
 };
 ```
 
-只定义在 `uri.cpp`；公开头仅前向声明。
+定义在 `detail/uri_parts.hpp`，由 `uri.hpp` 与注册表实现共享，以便简单 handle accessor 可以内联。
 
 ## 4. 注册路径
 

@@ -56,7 +56,23 @@ struct load_claims {
    *
    * @note Called by `load_coordinator::pump()` during admission.
    */
-  [[nodiscard]] bool conflicts_with(const load_claims& other) const noexcept;
+  [[nodiscard]] bool conflicts_with(const load_claims& other) const noexcept {
+    // A write conflicts with any access to the same URI in the other claim:
+    // concurrent readers of a value that this job replaces are not safe.
+    for (uri written : writes) {
+      if (other.reads.contains(written) || other.writes.contains(written)) {
+        return true;
+      }
+    }
+
+    // A read conflicts when the other job writes the exact value being read.
+    for (uri read : reads) {
+      if (other.writes.contains(read)) {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 /**

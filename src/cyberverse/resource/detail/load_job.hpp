@@ -16,10 +16,10 @@
 #include <system_error>
 #include <unordered_map>
 
-#include "cyberverse/resource/asset_data.hpp"
 #include "cyberverse/resource/detail/load_claims.hpp"
 #include "cyberverse/resource/detail/load_plan.hpp"
 #include "cyberverse/resource/detail/load_request.hpp"
+#include "cyberverse/resource/shared_owner.hpp"
 #include "cyberverse/resource/uri.hpp"
 #include "cyberverse/runtime/execution/handle.hpp"
 
@@ -56,8 +56,8 @@ enum class load_job_state : std::uint8_t {
  * a non-success error means the job failed and no values may be committed.
  */
 struct load_result {
-  /** @brief Produced asset data keyed by URI. */
-  std::unordered_map<uri, std::shared_ptr<asset_data>> values;
+  /** @brief Produced shared owners keyed by URI. */
+  std::unordered_map<uri, std::shared_ptr<const shared_owner>> values;
 
   /** @brief Failure reason; default-constructed error means success. */
   std::error_code error;

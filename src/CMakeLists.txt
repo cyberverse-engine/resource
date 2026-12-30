@@ -5,12 +5,8 @@ add_library(cyberverse::resource::static_lib ALIAS cyberverse_resource_static_li
 
 target_include_directories(cyberverse_resource_static_lib PUBLIC ../src)
 
-# URI layer plus the data model API. `detail/asset_slot` is
-# internal; `asset_data` is the immutable typed value, `asset_lease` is the
-# multi-URI demand lease, `manager.cpp` holds the manager
-# acquire/observation code, `asset_lease.cpp` the lease bookkeeping,
-# `asset_set.cpp` the demand tracking and snapshot publisher, and
-# `detail/asset_slot_set.cpp` the internal slot storage.
+# URI layer plus the data model API. `manager.cpp` holds the manager load/anchor code, and
+# `detail/slot_table.cpp` owns the slot registry.
 # `detail/recipe_definition.cpp` holds the recipe-definition normalization,
 # `detail/load_plan.cpp` the load-plan validation, and `detail/recipe_graph.cpp`
 # the node/edge graph maintenance. `detail/load_coordinator.cpp` holds queueing, claims
@@ -18,18 +14,19 @@ target_include_directories(cyberverse_resource_static_lib PUBLIC ../src)
 # holds the wavefront producer execution. Node erasure (`erase_node`) is still
 # declared on the internal base but not implemented; dependency-closure
 # extraction (`build_sub_graph`) and subgraph merge (`merge_sub_graph`) are
-# implemented for update and acquire requests; asset-data reaping and reload
-# requests are still placeholders.
+# implemented for update and load-only requests; slot reaping is implemented,
+# while reload requests remain placeholders.
 # runtime supplies execution::handle and stdexec; the detail producer interface
 # directly names stdexec::task, but resource still does not use scope_handle.
 set(
   HEADER_FILES
   cyberverse/resource.hpp
-  cyberverse/resource/asset_data.hpp
-  cyberverse/resource/asset_lease.hpp
-  cyberverse/resource/asset_set.hpp
-  cyberverse/resource/detail/asset_slot.hpp
+  cyberverse/resource/anchor_handle.hpp
+  cyberverse/resource/anchor_set.hpp
+  cyberverse/resource/anchor_statistics.hpp
+  cyberverse/resource/impl/cpu_buffer.hpp
   cyberverse/resource/detail/uri_syntax.hpp
+  cyberverse/resource/detail/uri_parts.hpp
   cyberverse/resource/desc/format.hpp
   cyberverse/resource/desc/format_decoder.hpp
   cyberverse/resource/desc/format_error.hpp
@@ -37,8 +34,15 @@ set(
   cyberverse/resource/error.hpp
   cyberverse/resource/kind.hpp
   cyberverse/resource/manager.hpp
+  cyberverse/resource/prefetch_set.hpp
   cyberverse/resource/producer_base.hpp
-  cyberverse/resource/detail/asset_slot_set.hpp
+  cyberverse/resource/shared_handle.hpp
+  cyberverse/resource/shared_owner.hpp
+  cyberverse/resource/snapshot.hpp
+  cyberverse/resource/types.hpp
+  cyberverse/resource/detail/slot.hpp
+  cyberverse/resource/detail/slot_table.hpp
+  cyberverse/resource/detail/snapshot_data.hpp
   cyberverse/resource/detail/load_claims.hpp
   cyberverse/resource/detail/load_coordinator.hpp
   cyberverse/resource/detail/load_executor.hpp
@@ -50,32 +54,32 @@ set(
   cyberverse/resource/detail/recipe_node.hpp
   cyberverse/resource/detail/recipe_definition.hpp
   cyberverse/resource/detail/recipe_graph.hpp
-  cyberverse/resource/uno.hpp
   cyberverse/resource/uri.hpp
   cyberverse/resource/uri_literal.hpp
-  cyberverse/resource/version.hpp
+  cyberverse/resource/view.hpp
 )
 
 # The URI layer needs the registry/parser and the kind/URI stream operators;
-# manager.cpp, asset_lease.cpp, asset_set.cpp, detail/load_claims.cpp,
+# manager.cpp, detail/load_claims.cpp,
 # detail/load_coordinator.cpp, detail/load_plan_build.cpp,
 # detail/load_plan.cpp, detail/producer_registry.cpp, detail/recipe_definition.cpp,
 # detail/recipe_graph.cpp, and desc/recipe.cpp hold the out-of-line data-model
 # code. desc/recipe.cpp owns the producer-parameter source staging factory.
 set(
   SOURCE_FILES
-  cyberverse/resource/asset_lease.cpp
-  cyberverse/resource/detail/asset_slot_set.cpp
+  cyberverse/resource/anchor_handle.cpp
+  cyberverse/resource/anchor_set.cpp
   cyberverse/resource/detail/load_claims.cpp
   cyberverse/resource/detail/load_coordinator.cpp
   cyberverse/resource/detail/load_executor.cpp
   cyberverse/resource/detail/load_plan_build.cpp
-  cyberverse/resource/asset_set.cpp
   cyberverse/resource/desc/format_error.cpp
   cyberverse/resource/error.cpp
   cyberverse/resource/desc/recipe.cpp
   cyberverse/resource/detail/producer_registry.cpp
   cyberverse/resource/manager.cpp
+  cyberverse/resource/prefetch_set.cpp
+  cyberverse/resource/detail/slot_table.cpp
   cyberverse/resource/detail/recipe_graph.cpp
   cyberverse/resource/detail/load_plan.cpp
   cyberverse/resource/detail/recipe_definition.cpp

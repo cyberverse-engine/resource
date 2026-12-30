@@ -62,6 +62,7 @@ using definition_lookup = std::function<std::shared_ptr<const recipe_definition>
     return std::make_error_code(std::errc::no_such_file_or_directory);
   case load_plan_error_reason::missing_definition:
   case load_plan_error_reason::cycle:
+  case load_plan_error_reason::non_terminal_target:
   case load_plan_error_reason::invalid_plan:
     return std::make_error_code(std::errc::invalid_argument);
   }
@@ -108,13 +109,13 @@ std::expected<std::shared_ptr<const load_plan>, load_plan_error> finalize_plan(
   // Pin each published lookup once: repeated queries must not observe
   // different values while the plan is assembled, and materialized inputs keep
   // the returned shared_ptr alive for the plan's lifetime.
-  std::unordered_map<uri, std::shared_ptr<asset_data>> published_cache;
-  auto published_data_of = [&](uri target) -> std::shared_ptr<asset_data> {
+  std::unordered_map<uri, std::shared_ptr<const shared_owner>> published_cache;
+  auto published_data_of = [&](uri target) -> std::shared_ptr<const shared_owner> {
     const auto entry = published_cache.find(target);
     if (entry != published_cache.end()) {
       return entry->second;
     }
-    std::shared_ptr<asset_data> data;
+    std::shared_ptr<const shared_owner> data;
     if (published_data) {
       data = published_data(target);
     }
@@ -439,16 +440,18 @@ build_acquire_plan(const recipe_graph& graph, std::span<const uri> targets, publ
     if (dirty_nodes.contains(target)) {
       continue;
     }
+    const recipe_node* node = graph.find(target);
+    if (node == nullptr || !node->definition()) {
+      return std::unexpected(make_plan_error(load_plan_error_reason::unknown_target, target));
+    }
+    if (node->definition()->role() != desc::recipe_role::terminal) {
+      return std::unexpected(make_plan_error(load_plan_error_reason::non_terminal_target, target));
+    }
     // Already published: acquire is an ensure-loaded operation, not a forced
     // reload. A concurrent provider commit between the manager's check and
     // this derivation is therefore a no-op instead of a duplicate execution.
     if (published_data && published_data(target)) {
       continue;
-    }
-
-    const recipe_node* node = graph.find(target);
-    if (node == nullptr || !node->definition()) {
-      return std::unexpected(make_plan_error(load_plan_error_reason::unknown_target, target));
     }
     dirty_nodes.insert(target);
   }

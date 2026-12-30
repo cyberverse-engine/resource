@@ -150,7 +150,7 @@ committed graph 与候选快照共用 `recipe_graph`：候选快照就是 `uniqu
 
 ### 5.4 Recipe revision
 
-- `revision_type` 是 `uint64_t`，`initial_revision == 0`；定义在 `version.hpp`。
+- `revision_type` 是 `uint64_t`，`initial_revision == 0`；定义在 `types.hpp`。
 - `recipe_graph` 持有 graph-local `revision_`；`recipe_node` 持有自己的 `revision_`。
 - 赋值规则：
   - `add_node` 创建/替换节点时标记为当前 `graph.revision()`；不推进 graph revision。

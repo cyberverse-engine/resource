@@ -22,22 +22,25 @@ namespace resource {
 /**
  * @brief Kind of resource named by a URI
  *
- * The enumerators are split into two groups:
- * - the render-core hand-off kinds (`pso`, `srb`, `texture`, `cpu_buffer`,
- *   `gpu_buffer`), which keep their original values for compatibility;
+ * The enumerators are split into groups:
+ * - engine hand-off kinds (`shader_binding_layout`, `texture`, `cpu_buffer`,
+ *   `gpu_buffer`). `cpu_buffer` is owned by this library; GPU-backed kinds are
+ *   implemented by render-core;
  * - the general game-asset catalog (`mesh` through `binary`).
+ * - pipeline kinds appended after the general catalog (`graphics_pipeline`,
+ *   `compute_pipeline`) so the two pipeline types have distinct resource kinds.
  *
- * Enumerator values are append-only. `undefined` is not a resource kind; the
- * URI parser rejects it. `kind_from_string` still resolves the name
- * `"undefined"` so tooling can round-trip every enumerator.
+ * The catalog has no reserved numeric gap. `undefined` is not a resource kind;
+ * the URI parser rejects it. `kind_from_string` still resolves the name
+ * `"undefined"` so tooling can round-trip every enumerator. New enumerators are
+ * appended to the end from this point forward; the retired name `pso` is not
+ * accepted.
  */
 enum class kind {
   /** @brief Undefined kind */
   undefined = 0,
-  /** @brief Pipeline state object */
-  pso,
   /** @brief Shader resource binding layout */
-  srb,
+  shader_binding_layout,
   /** @brief Texture or image asset */
   texture,
   /** @brief CPU-side buffer */
@@ -66,6 +69,10 @@ enum class kind {
   text,
   /** @brief Opaque binary blob */
   binary,
+  /** @brief Graphics pipeline state object */
+  graphics_pipeline,
+  /** @brief Compute pipeline state object */
+  compute_pipeline,
 };
 
 /**
@@ -75,9 +82,24 @@ enum class kind {
  * Use `is_valid` to filter it down to resource kinds.
  */
 inline constexpr kind all_kinds[] = {
-  kind::undefined, kind::pso,      kind::srb,    kind::texture, kind::cpu_buffer, kind::gpu_buffer,
-  kind::mesh,      kind::material, kind::shader, kind::audio,   kind::scene,      kind::animation,
-  kind::font,      kind::script,   kind::config, kind::text,    kind::binary,
+  kind::undefined,
+  kind::shader_binding_layout,
+  kind::texture,
+  kind::cpu_buffer,
+  kind::gpu_buffer,
+  kind::mesh,
+  kind::material,
+  kind::shader,
+  kind::audio,
+  kind::scene,
+  kind::animation,
+  kind::font,
+  kind::script,
+  kind::config,
+  kind::text,
+  kind::binary,
+  kind::graphics_pipeline,
+  kind::compute_pipeline,
 };
 
 /** @brief Number of enumerators in `all_kinds`. */
@@ -89,7 +111,9 @@ inline constexpr std::size_t kind_count = std::size(all_kinds);
  * @param value Kind to test
  * @return True for every enumerator except `undefined` and out-of-range values
  */
-[[nodiscard]] constexpr bool is_valid(kind value) noexcept { return value >= kind::pso && value <= kind::binary; }
+[[nodiscard]] constexpr bool is_valid(kind value) noexcept {
+  return value >= kind::shader_binding_layout && value <= kind::compute_pipeline;
+}
 
 /**
  * @brief Canonical lower-case name of a resource kind.
@@ -99,10 +123,8 @@ inline constexpr std::size_t kind_count = std::size(all_kinds);
  */
 [[nodiscard]] constexpr std::string_view to_string(kind value) noexcept {
   switch (value) {
-  case kind::pso:
-    return "pso";
-  case kind::srb:
-    return "srb";
+  case kind::shader_binding_layout:
+    return "shader_binding_layout";
   case kind::texture:
     return "texture";
   case kind::cpu_buffer:
@@ -131,6 +153,10 @@ inline constexpr std::size_t kind_count = std::size(all_kinds);
     return "text";
   case kind::binary:
     return "binary";
+  case kind::graphics_pipeline:
+    return "graphics_pipeline";
+  case kind::compute_pipeline:
+    return "compute_pipeline";
   case kind::undefined:
   default:
     return "undefined";
@@ -141,8 +167,8 @@ inline constexpr std::size_t kind_count = std::size(all_kinds);
  * @brief Resolve a resource kind from its exact canonical name.
  *
  * Matching is case-sensitive and accepts only the lower-case names returned by
- * to_string(). The legacy render-core names `binding` and `buffer` are not
- * accepted.
+ * to_string(). The retired names `pso`, `srb`, and legacy render-core names
+ * `binding` and `buffer` are not accepted.
  *
  * @param name Kind name
  * @return Resolved kind, or `std::nullopt` when the name is unknown. The name

@@ -31,25 +31,6 @@
 namespace cyberverse {
 namespace resource {
 
-namespace detail {
-
-/**
- * @brief Immutable registered URI payload owned by the hidden registry.
- *
- * The registry stores these in a stable per-shard deque, so uri can keep a raw
- * pointer and never needs to look the object up again by uno. The type is
- * defined only in this translation unit; the public header forward-declares it.
- */
-struct uri_parts {
-  resource::kind kind;
-  std::string text;
-  std::string org;
-  std::string path;
-  uno id = no_uno;
-};
-
-} // namespace detail
-
 namespace {
 
 /**
@@ -261,30 +242,6 @@ uri_registry& registry() {
 }
 
 } // namespace
-
-uri::uri(const detail::uri_parts* parts, resource::uno id) noexcept : parts_{ parts }, uno_{ id } {}
-
-bool uri::is_valid() const noexcept { return parts_ != nullptr; }
-
-uri::operator bool() const noexcept { return is_valid(); }
-
-resource::kind uri::kind() const noexcept { return parts_ != nullptr ? parts_->kind : resource::kind::undefined; }
-
-std::string_view uri::org() const noexcept {
-  return parts_ != nullptr ? std::string_view{ parts_->org } : std::string_view{};
-}
-
-std::string_view uri::path() const noexcept {
-  return parts_ != nullptr ? std::string_view{ parts_->path } : std::string_view{};
-}
-
-std::string_view uri::text() const noexcept {
-  return parts_ != nullptr ? std::string_view{ parts_->text } : std::string_view{};
-}
-
-std::string uri::to_string() const { return std::string{ text() }; }
-
-bool operator==(uri lhs, uri rhs) noexcept { return lhs.parts_ == rhs.parts_; }
 
 std::expected<uri, std::error_code> make_uri(std::string_view text) {
   const auto syntax = detail::parse_uri_syntax(text);

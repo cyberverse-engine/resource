@@ -24,128 +24,87 @@
 #include <utility>
 #include <vector>
 
-#include "cyberverse/resource/asset_data.hpp"
-#include "cyberverse/resource/asset_lease.hpp"
+#include "cyberverse/resource/anchor_handle.hpp"
+#include "cyberverse/resource/anchor_statistics.hpp"
 #include "cyberverse/resource/desc/recipe.hpp"
-#include "cyberverse/resource/detail/asset_slot_set.hpp"
 #include "cyberverse/resource/detail/producer_registry.hpp"
 #include "cyberverse/resource/detail/recipe_graph.hpp"
+#include "cyberverse/resource/detail/slot_table.hpp"
 #include "cyberverse/resource/producer_base.hpp"
+#include "cyberverse/resource/shared_handle.hpp"
+#include "cyberverse/resource/snapshot.hpp"
+#include "cyberverse/resource/types.hpp"
 #include "cyberverse/resource/uri.hpp"
-#include "cyberverse/resource/version.hpp"
-#include "cyberverse/runtime/execution/handle.hpp"
 
 namespace cyberverse {
 namespace resource {
 
 namespace detail {
 class load_coordinator;
+class slot_table;
 } // namespace detail
 
 /**
- * @brief Top-level facade that owns every asset slot and publishes asset data.
+ * @brief Top-level facade owning recipe state, slots, and loading.
  *
- * The manager owns one private nested `state`, which holds the committed
- * `detail::recipe_graph`, the `detail::asset_slot_set`, and the single state
- * mutex. It also owns the immutable `detail::producer_registry` used to resolve
- * recipe producers and a `detail::load_coordinator` that validates and commits
- * recipe updates. The state mutex protects both the graph and the published
- * asset slots; `detail::asset_slot_set::generation()` is atomic. Slots are held
- * through `std::shared_ptr<detail::asset_slot>` and leases share their
- * ownership, so a lease may outlive the manager. The manager must outlive every
- * call made through it and every `asset_set` bound to it.
+ * The manager owns a producer registry, a `detail::slot_table` for every
+ * current URI/bindless version, one private `state` holding the committed
+ * `detail::recipe_graph`, and a load coordinator. The state mutex protects only
+ * the recipe graph; the slot table has its own lock. The coordinator acquires
+ * the state lock before any slot-table lock, and no slot-table operation ever
+ * takes the state lock, so that order is the only supported nesting.
  *
- * This public header includes `detail/asset_slot_set.hpp`,
- * `detail/recipe_graph.hpp`, and `detail/producer_registry.hpp` because the
- * private state and registry are held by value. That is a deliberate exception
- * to the usual public-header/detail-header boundary: consumers must not name or
- * use the detail types exposed transitively. `detail::load_coordinator` is a
- * friend and operates on the same private state.
+ * Demand is provided by owning `anchor_handle` values held in an `anchor_set`,
+ * `prefetch_set`, or by the caller directly. Requesting an anchor only creates
+ * or reuses the stable URI slot and registers demand. Unknown and intermediate
+ * URIs stay bound but unbound until a later terminal commit publishes to the
+ * same slot. Loading is explicit through `spawn_load()`, which returns a
+ * request `load_handle_type`. `stats(anchors)` returns a resource statistics
+ * snapshot at the call and never triggers or observes a load. Both containers
+ * expose the same `stats()` operation. There is no public `acquire` entry
+ * point; `spawn_load(uri)` is the explicit URI trigger.
  *
- * Demand and loading are one operation now: `acquire()` registers demand
- * synchronously and returns a tuple of the demand lease and a non-owning
- * `load_handle_type` observing the load it starts. Targets that already have
- * published data complete immediately; the remaining targets are submitted as
- * one acquire request and evaluated by the manager-owned load coordinator. The
- * lease holds at most one demand reference per distinct URI.
+ * Consumer reads:
+ * - `get<T>(uri)` returns the current published owner as
+ *   `shared_handle<const T>`, or an empty handle when absent, unloaded, or
+ *   type-mismatched. It neither creates demand nor creates a slot.
+ * - `anchor_set`/`prefetch_set` supply anchor statistics snapshots, while
+ *   snapshots supply fixed versions; `get<T>` is a point-in-time convenience
+ *   read.
+ * - `use_count(uri)` is a diagnostic owner count and has no demand side effect.
+ * - `recipe_revision()` is the graph-local committed revision.
  *
- * Observation is split into three entry points:
- * - `get(uri)` returns the current asset data of one asset.
- * - `get(range, out_generation)` returns one current value per requested URI and
- *   optionally writes the manager generation observed under the same lock.
- * - `compute_updates(range)` compares caller-held `shared_ptr<asset_data>`
- *   pointers with the manager's current values and returns only the changed
- *   entries as an `updates_diff`.
+ * Publication and reaping: only the load coordinator commits recipe output,
+ * publishing terminal `shared_owner` values into the slot table. Releasing the
+ * last anchor owner queues a URI slot for deferred release; `pin()` and
+ * `reap_pending()` drain that queue. Bindless slots and URI slots follow the same
+ * owner-count rules, while only bindless slots are removed from the registry.
  *
- * Acquire locking: the common case (slot already exists) takes only the shared
- * lock and fills the lease there. Only a missing slot upgrades to the unique
- * lock to insert the map entry. The bulk overload keeps the shared lock while
- * every target is present and upgrades once at the first miss; the demand
- * references taken before the hand-off keep their slots out of the reaping
- * pass. The state lock is released before submitting the acquire request,
- * because coordinator admission derives the plan under that same lock. If a
- * future profile shows a very large bulk acquire stalling a frame, add a
- * chunked synchronous API rather than an asynchronous acquire.
+ * `spawn_upsert_recipe()` and explicit load submission require
+ * `runtime::execution::default_scheduler()` when producer work is needed. The
+ * returned load handle reports submission or execution errors; a manager
+ * constructed before scheduler initialization can still be queried and
+ * anchored. Recipe query/edit APIs remain future work.
  *
- * Locking:
- * - `get()` (single and range), `compute_updates()`, `asset_contains()`,
- *   `asset_count()`, and `asset_use_count()` take the state shared lock.
- * - `acquire()` uses the shared fast path above and takes the unique lock only
- *   to create missing slots.
- * - The commit path takes the unique lock: it replaces slot data and advances
- *   the slot set's generation inside that lock, so a reader that copies a value
- *   under the shared lock sees a consistent graph/data pair. The future reaping
- *   pass will use the same lock.
- * - `asset_generation()` is a lock-free atomic load from the slot set.
+ * Lifecycle: every manager call requires a live manager. Pinned snapshots and
+ * concrete `shared_handle` values keep their observed versions alive after the
+ * manager is destroyed; an anchor handle keeps its slot record alive but not
+ * the manager facade. Loaded work runs on the scheduler pool; the coordinator
+ * joins every job during destruction, and manager destruction may run
+ * concurrently with `scheduler::close()` because both drain the shared scope.
  *
- * Versions and reaping: the slot set's generation is the epoch of the
- * manager's published asset-data table. A successful coordinator commit
- * increments it under the unique lock and stores the new `asset_data` in the
- * slot. Values do not carry a generation themselves: `compute_updates` detects
- * a change by comparing `std::shared_ptr<asset_data>` identity, so republishing
- * a URI always produces a new pointer. A slot with demand count zero is not
- * reaped by a lease destructor (that would race with readers); the future
- * reaping pass releases the data and erases the map entry under the unique
- * lock. That pass is not implemented in this stage, so releasing a lease
- * currently leaves the slot in the map.
- *
- * Stage boundary: acquire, `get`, `compute_updates`, `asset_contains`,
- * `asset_generation`, `asset_count`, and `asset_use_count` are implemented as
- * in-memory reads/bookkeeping plus acquire-driven loading. Asset-data
- * publication, including generation bumps, is implemented through the
- * coordinator commit; reaping and recipe query/edit APIs are still future work.
- * Acquire-driven producer execution runs on the scheduler pool, so the caller
- * must initialize `runtime::execution::default_scheduler()` before a load that
- * actually needs producer work; the returned handle then reports any
- * submission error.
- *
- * Recipe storage: the private manager state owns the committed
- * `detail::recipe_graph`. `spawn_upsert_recipe()` converts public `desc::recipe`
- * values into internal definitions and submits a request to the manager-owned
- * load coordinator. Graph validation, cycle detection, execution, and commit
- * are coordinator responsibilities; recipe query/edit APIs remain future work.
- *
- * Lifecycle: `asset_set` and every acquire call require a live manager. A lease
- * shares ownership of its slots through `detail::asset_slot`'s `shared_ptr`, so
- * a lease may outlive the manager and remains safe to destroy; the manager must
- * not be accessed through a dangling pointer after destruction.
- *
- * Thread safety: the query and acquire methods are safe for concurrent
- * callers. Loaded work runs on the scheduler pool; acquire itself does not
- * create a thread and the coordinator joins its jobs during destruction.
- *
- * The trivial observers (constructors/destructor, `get(uri)`, the range `get`
- * and `compute_updates` templates, `asset_contains`, `asset_generation`,
- * `asset_count`) are inline here and forward to the private manager state.
- * `asset_use_count` and the acquire overloads live in `manager.cpp`.
+ * Thread safety: reads, anchor requests, loading, publication, and pinning are
+ * safe for concurrent callers. `get<T>` and `stats()` may query one slot while
+ * a commit replaces its version without invalidating previously returned
+ * handles.
  */
 class manager {
 private:
   /**
-   * @brief Committed manager state: graph, slots, and their shared lock.
+   * @brief Committed manager state: recipe graph and its lock.
    *
-   * The single mutex protects both the recipe graph and the asset slot set, so
-   * a recipe commit can update configuration and published data atomically.
+   * The mutex protects the recipe graph. Slot publication uses the manager's
+   * separate slot-table lock, always acquired after this one by the coordinator.
    * This type is private to manager; the load coordinator is a friend so it can
    * operate on the same private state without a public accessor.
    */
@@ -153,10 +112,7 @@ private:
     /** @brief Committed recipe topology and immutable definitions. */
     detail::recipe_graph graph;
 
-    /** @brief Published asset slots and the asset-data generation. */
-    detail::asset_slot_set slots;
-
-    /** @brief Single lock protecting both @c graph and @c slots. */
+    /** @brief Lock protecting the committed graph. */
     mutable std::shared_mutex mutex;
   };
 
@@ -164,7 +120,7 @@ private:
 
 public:
   /** @brief Non-owning observer of one submitted load. */
-  using load_handle_type = runtime::execution::handle<std::expected<void, std::error_code>>;
+  using load_handle_type = resource::load_handle_type;
 
   /** @brief Producer implementations keyed by their stable id. */
   using producer_map_type = std::unordered_map<std::string, std::unique_ptr<producer_base>>;
@@ -175,7 +131,7 @@ public:
    * The empty registry is valid for asset operations; recipe upserts that name
    * a producer fail until a manager with a populated map is constructed.
    */
-  manager();
+  manager() : manager(producer_map_type{}) {}
 
   /**
    * @brief Create a manager owning @p producers.
@@ -197,197 +153,170 @@ public:
   ~manager();
 
   /**
-   * @brief Current published asset data of @p target.
+   * @brief Current published asset exposed as a typed consumer handle.
    *
-   * The returned shared_ptr keeps the data version alive independently of the
-   * slot, so a replacement never invalidates it. The call does not register
-   * demand; callers that must keep an asset loaded across updates should
-   * acquire a lease through `acquire()` or an `asset_set`.
+   * This is the consumer-facing read path. The shared_owner token must match
+   * @p T; a missing, unloaded, or differently typed asset yields an empty
+   * handle. The call does not register manager demand or pin the URI against
+   * future updates; the returned handle retains the concrete version it
+   * observed.
    *
+   * @tparam T Concrete payload type to request, without const
    * @param target URI to query
-   * @return Published asset data, or null when the slot does not exist or has
-   *         not been loaded yet
+   * @return Typed handle to the current value, or an empty handle
    */
-  [[nodiscard]] std::shared_ptr<asset_data> get(uri target) const {
-    std::shared_lock lock(state_.mutex);
-    return state_.slots.data_of(state_.slots.find(target));
+  template <typename T>
+    requires(detail::is_shared_owner_value_v<T> && !std::is_const_v<T>)
+  [[nodiscard]] shared_handle<const T> get(uri target) const {
+    const std::shared_ptr<const shared_owner> owner = slot_table_->published_owner(target);
+    return owner ? shared_handle<const T>{ owner } : shared_handle<const T>{};
   }
 
   /**
-   * @brief Current asset data of every URI in an input range at one generation.
+   * @brief Create an unbound bindless anchor.
    *
-   * Accepts any input range whose value type is `uri` (span, array, vector,
-   * ...), so callers can pass a demand collection without materializing a
-   * contiguous copy. A single shared lock covers the generation and every
-   * requested entry, so all values belong to the same published generation.
-   * Missing or unloaded slots map to null; duplicates collapse because the
-   * result is keyed by URI. The call does not register demand and never creates
-   * a slot.
+   * The slot has no URI and no current version. The returned anchor owns one
+   * hard-demand reference. Publishing a version through `publish()` makes it
+   * ready; snapshots can include the unbound anchor and resolve it as empty.
    *
-   * @tparam Range Input range with `uri` values
-   * @param targets URIs to query
-   * @param out_generation When non-null, receives the generation observed with
-   *        the returned values
-   * @return One value per unique requested URI, null when missing/unloaded
-   *
-   * @throw std::bad_alloc When building the result map fails
+   * @return Owning handle to the new bindless slot
+   * @throw std::bad_alloc When allocating the slot record fails
    */
-  template <std::ranges::input_range Range>
-    requires std::same_as<std::ranges::range_value_t<Range>, uri>
-  [[nodiscard]] std::unordered_map<uri, std::shared_ptr<asset_data>>
-  get(Range&& targets, generation_type* out_generation = nullptr) const {
-    std::shared_lock lock(state_.mutex);
-
-    const generation_type generation = state_.slots.generation();
-    if (out_generation != nullptr) {
-      *out_generation = generation;
-    }
-
-    std::unordered_map<uri, std::shared_ptr<asset_data>> data;
-    if constexpr (std::ranges::sized_range<Range>) {
-      data.reserve(static_cast<std::size_t>(std::ranges::size(targets)));
-    }
-    for (const uri target : targets) {
-      data.emplace(target, state_.slots.data_of(state_.slots.find(target)));
-    }
-    return data;
-  }
-
-  /** @brief Difference between caller-held asset data and current values. */
-  struct updates_diff {
-    /**
-     * @brief Asset-table generation observed with the changed values.
-     *
-     * This is the published asset-data epoch, not the recipe-graph revision;
-     * recipe revision is queried separately through `recipe_revision()`.
-     */
-    generation_type generation = initial_generation;
-    /**
-     * @brief Changed entries keyed by URI; null means no current data.
-     *
-     * An entry is present exactly when the URI's current published data
-     * pointer differs from the held pointer supplied by the caller.
-     */
-    std::unordered_map<uri, std::shared_ptr<asset_data>> updated;
-  };
+  [[nodiscard]] anchor_handle make_anchor() { return slot_table_->make_anchor(); }
 
   /**
-   * @brief Difference between caller-held asset data and current values.
+   * @brief Create an owning anchor for a managed URI.
    *
-   * `updated` contains one entry for every input URI whose current published
-   * `std::shared_ptr<asset_data>` differs from the pointer supplied by the
-   * caller. The comparison is by pointer identity, not by content: asset data
-   * is immutable and every publication produces a new value, so the same
-   * pointer means "unchanged" and a different pointer (including null) means
-   * "changed". A null held pointer means the caller holds no data for that URI,
-   * so a currently unloaded URI (null) produces no entry. The mapped value is
-   * the manager's current data and may be null: a null entry means the URI is
-   * currently unloaded and the caller should clear its held value while keeping
-   * the demand/URI.
+   * Any valid URI can be bound before its recipe is committed. The returned
+   * anchor binds to the stable URI-bound slot and establishes hard demand; it
+   * never starts a load. Unknown and intermediate URIs remain unbound, and a
+   * later terminal commit publishes into this same slot so the anchor observes
+   * the value without being recreated. Use `spawn_load(uri)` when the caller
+   * wants to start loading explicitly.
    *
-   * Unchanged URIs are omitted, so a caller that already holds most values pays
-   * only for the changed entries. The input range is traversed once and is never
-   * copied or materialized: callers such as `asset_set` can pass their own
-   * URI-to-asset-data map directly.
-   *
-   * Recipe revision is deliberately not part of this diff. Revision versions
-   * the graph and lives on `detail::recipe_node`; it is not stored on
-   * `asset_data` and is not comparable with an asset pointer. A commit can
-   * advance the graph revision while publishing the same value pointer, and an
-   * acquire commit can publish new values without changing the revision, so
-   * consumers that also need the graph epoch must read `recipe_revision()`.
-   *
-   * @tparam Range Input range whose elements are convertible to
-   *         `std::pair<uri, std::shared_ptr<asset_data>>`; URIs should be
-   *         unique
-   * @param held Held data per URI; null when no data is held
-   * @return Manager generation plus one current value per changed URI
-   *
-   * @throw std::bad_alloc When building the result map fails
+   * @param target Managed URI; its recipe may not be committed yet
+   * @return Owning anchor to the URI slot
+   * @throw std::invalid_argument When @p target is an invalid URI
+   * @throw std::bad_alloc When allocating the slot record or anchor fails
    */
-  template <std::ranges::input_range Range>
-    requires std::convertible_to<std::ranges::range_reference_t<Range>, std::pair<uri, std::shared_ptr<asset_data>>>
-  [[nodiscard]] updates_diff compute_updates(Range&& held) const {
-    std::shared_lock lock(state_.mutex);
+  [[nodiscard]] anchor_handle make_anchor(uri target) { return slot_table_->make_anchor(target); }
 
-    updates_diff result;
-    result.generation = state_.slots.generation();
-    for (auto&& entry : held) {
-      const uri target = entry.first;
-
-      std::shared_ptr<asset_data> current = state_.slots.data_of(state_.slots.find(target));
-      if (current != entry.second) {
-        result.updated.emplace(target, std::move(current));
-      }
-    }
-    return result;
+  /**
+   * @brief Adopt an existing typed version as a ready bindless resource.
+   *
+   * The concrete shared_owner is retained by the new slot. The supplied handle
+   * is only used to transfer that reference; the returned anchor is an
+   * independent logical owner and does not carry a URI or resource kind.
+   *
+   * @tparam T Concrete object type stored in @p content, possibly const
+   * @param content Concrete version to adopt; must be non-empty
+   * @return Owning handle to the new bindless slot
+   * @throw std::invalid_argument When @p content is empty
+   * @throw std::bad_alloc When allocating the slot record fails
+   */
+  template <typename T>
+    requires(detail::is_shared_owner_value_v<T>)
+  [[nodiscard]] anchor_handle adopt(shared_handle<T> content) {
+    return adopt_owner(content.owner());
   }
 
   /**
-   * @brief Whether a slot exists for @p target.
+   * @brief Publish a new concrete version to a bindless slot.
    *
-   * A slot exists as soon as demand is registered for it, even if no data has
-   * been loaded yet. Use `get() != nullptr` to test for loaded data.
+   * The previous version is not mutated. Existing snapshots and shared_handle
+   * values keep the old version alive; this manager releases only its own
+   * current-version reference. URI-bound and foreign slots are rejected.
    *
-   * @param target URI to query
-   * @return True when the slot is present in the manager map
+   * @tparam T Concrete object type stored in @p content, possibly const
+   * @param anchor Non-empty handle to a bindless slot owned by this manager
+   * @param content New concrete version; must be non-empty
+   * @throw std::invalid_argument When the anchor is empty/foreign/not bindless or
+   *        @p content is empty
    */
-  [[nodiscard]] bool asset_contains(uri target) const {
-    std::shared_lock lock(state_.mutex);
-    return state_.slots.contains(target);
+  template <typename T>
+    requires(detail::is_shared_owner_value_v<T>)
+  void publish(const anchor_handle& anchor, const shared_handle<T>& content) {
+    publish_owner(anchor, content.owner());
   }
 
   /**
-   * @brief Register demand for @p target and start its load when needed.
+   * @brief Observe one anchor's source state.
    *
-   * The common path takes only the shared lock and returns a lease holding the
-   * existing slot. A missing slot upgrades to the unique lock to insert the map
-   * entry. Demand registration is synchronous; when the target has no published
-   * data, the call additionally submits one acquire request to the load
-   * coordinator after releasing the state lock. The returned handle observes
-   * that request; if the target is already published, the handle is already
-   * attached and successful and no producer runs.
-   *
-   * A non-empty acquire always returns an attached handle. Errors and
-   * cancellation are reported through the handle's
-   * `std::expected<void, std::error_code>` value; an unknown recipe completes
-   * with `std::errc::no_such_file_or_directory`, and an uninitialized scheduler
-   * completes with the scheduler's error code.
-   *
-   * @param target URI to acquire
-   * @return Demand lease for @p target plus a non-owning load observer
-   *
-   * @throw std::bad_alloc When creating the slot, the lease, or the request fails
+   * @param anchor Anchor to inspect
+   * @return Current availability; empty/foreign handles report `invalid`
    */
-  [[nodiscard]] std::tuple<asset_lease, load_handle_type> acquire(uri target);
+  [[nodiscard]] anchor_status query(const anchor_handle& anchor) const { return slot_table_->query(anchor); }
 
   /**
-   * @brief Register demand for every distinct URI in @p targets and load them.
+   * @brief Pin one immutable version cut for a set of anchors.
    *
-   * Returns one lease containing one demand reference per distinct URI plus a
-   * non-owning observer of the load of the targets that were not published at
-   * registration time. Duplicate URIs (repeated in the input) collapse into a
-   * single reference; call `acquire()` again if independent demand references
-   * are required. The lease map has no meaningful iteration order.
+   * The returned snapshot is independent of the manager and table. Empty and
+   * foreign anchors are ignored; each accepted anchor gets an entry even when
+   * it has no current content. The pin does not add demand or owners.
    *
-   * Every missing target is submitted as one acquire request, so the batch
-   * shares that plan's atomic failure domain. If no target needs loading, the
-   * returned handle is already attached and successful. An empty input returns
-   * an empty lease and an unattached handle.
-   *
-   * The shared lock is held while every target already exists. The first miss
-   * releases it and continues under the unique lock, creating the remaining
-   * slots; the demand references taken before the hand-off keep those slots out
-   * of the reaping pass. If an allocation throws, the partially built lease is
-   * destroyed and releases the counts already taken; newly created slots stay
-   * in the map at zero demand.
-   *
-   * @param targets URIs to acquire
-   * @return Demand lease for every distinct input URI plus a load observer
-   *
-   * @throw std::bad_alloc When creating a slot, a lease entry, or the request fails
+   * @param anchors Anchors to capture
+   * @return Immutable snapshot
+   * @throw std::bad_alloc When allocating the pinned map fails
    */
-  [[nodiscard]] std::tuple<asset_lease, load_handle_type> acquire(std::span<const uri> targets);
+  [[nodiscard]] std::shared_ptr<const snapshot> pin(std::span<const anchor_handle> anchors) const;
+
+  /**
+   * @brief Drain slots whose last anchor owner was released.
+   *
+   * This is the maintenance point for pending_release. Bindless slots with no
+   * remaining owner are retired; URI-bound slots keep their identity but
+   * lose their current version. Snapshot and shared_handle references keep
+   * concrete versions alive independently of this call.
+   *
+   * @throw std::bad_alloc Before mutating state when release bookkeeping
+   *        cannot be allocated
+   */
+  void reap_pending() { slot_table_->reap_pending(); }
+
+  /**
+   * @brief Count current resource availability for an anchor batch.
+   *
+   * The returned snapshot covers every distinct non-empty anchor owned by this
+   * manager, including bindless anchors. Empty and foreign anchors are ignored.
+   * The call does not add owners, start a load, create a slot, or keep content
+   * alive. Counts reflect the slot table at this call only; call `stats()`
+   * again after publication or release. It does not inspect load requests.
+   *
+   * @param anchors Anchors to count
+   * @return Statistics snapshot for the supported anchors
+   */
+  [[nodiscard]] anchor_statistics stats(std::span<const anchor_handle> anchors) const {
+    return slot_table_->statistics(anchors);
+  }
+
+  /**
+   * @brief Submit one explicit load request for @p target.
+   *
+   * This is the low-level URI-based load trigger. It does not create an anchor,
+   * register demand, or create a slot. No slot records the request or its
+   * outcome. A known committed terminal recipe is loaded (or skipped when its
+   * current version is already published); unknown, intermediate, or invalid
+   * targets complete the returned handle with an error. An empty batch completes
+   * successfully; duplicate targets collapse.
+   *
+   * @param target URI to load
+   * @return Non-owning observer of the submitted load request
+   */
+  [[nodiscard]] load_handle_type spawn_load(uri target);
+
+  /**
+   * @brief Submit one explicit batch load request for @p targets.
+   *
+   * All distinct valid targets share one load plan and one atomic failure
+   * domain. Invalid URIs make the whole call complete with `invalid_argument`.
+   * An empty batch returns an attached successful handle. Demand remains owned
+   * by existing anchors; this call never creates anchors or slots, and no slot
+   * records the request or its outcome.
+   *
+   * @param targets URIs to load; duplicates collapse
+   * @return Non-owning observer of the submitted batch request
+   */
+  [[nodiscard]] load_handle_type spawn_load(std::span<const uri> targets);
 
   /**
    * @brief Build a recipe update and submit it to the load coordinator.
@@ -424,17 +353,10 @@ public:
   [[nodiscard]] load_handle_type spawn_upsert_recipe(std::span<const desc::recipe> descriptions);
 
   /**
-   * @brief Generation of the published asset-data table.
-   *
-   * @return Manager generation; `initial_generation` before any publication
-   */
-  [[nodiscard]] generation_type asset_generation() const noexcept { return state_.slots.generation(); }
-
-  /**
    * @brief Revision of the committed recipe graph.
    *
    * The value starts at `initial_revision`. A successful update commit merges
-   * its plan subgraph and advances this revision exactly once; acquire commits,
+   * its plan subgraph and advances this revision exactly once; load-only commits,
    * failed loads, and cancellations do not change it. The value is graph-local:
    * it describes this manager's recipe graph only, cannot be compared with another
    * manager's revision, and is not a content identity.
@@ -447,30 +369,40 @@ public:
   }
 
   /**
-   * @brief Number of assets currently tracked by the manager.
-   *
-   * One slot is tracked per asset URI, including assets that are not loaded yet.
-   *
-   * @return Asset count
-   */
-  [[nodiscard]] std::size_t asset_count() const {
-    std::shared_lock lock(state_.mutex);
-    return state_.slots.size();
-  }
-
-  /**
    * @brief Current demand count of the slot bound to @p target.
    *
-   * This is the number of live `asset_lease` demand references on the slot. It
-   * is a read-only diagnostic observer: the call does not register demand, does
-   * not create a slot, and does not affect reaping.
+   * This is the number of owning anchors of the URI slot in the new slot table.
+   * It is a read-only diagnostic observer: the call does not register demand,
+   * does not create a slot, and does not affect reaping.
    *
    * @param target URI to query
    * @return Demand count, or 0 when the slot does not exist
    */
-  [[nodiscard]] std::size_t asset_use_count(uri target) const;
+  [[nodiscard]] std::size_t use_count(uri target) const { return slot_table_->uri_owner_count(target); }
 
 private:
+  /**
+   * @brief Adopt an erased concrete version into a new bindless slot.
+   *
+   * @param owner Concrete shared version; must be non-null
+   * @return Owning anchor for the new bindless slot
+   * @throw std::invalid_argument When @p owner is null
+   */
+  [[nodiscard]] anchor_handle adopt_owner(std::shared_ptr<const shared_owner> owner) {
+    return slot_table_->adopt(std::move(owner));
+  }
+
+  /**
+   * @brief Publish an erased concrete version to a bindless slot.
+   *
+   * @param anchor Non-empty bindless anchor owned by this manager
+   * @param owner New concrete version; must be non-null
+   * @throw std::invalid_argument When the anchor/owner is not valid
+   */
+  void publish_owner(const anchor_handle& anchor, std::shared_ptr<const shared_owner> owner) {
+    slot_table_->publish(anchor, std::move(owner));
+  }
+
   /**
    * @brief Convert one public description into an internal definition.
    *
@@ -491,25 +423,21 @@ private:
   make_recipe_definition(const desc::recipe& description) const;
 
   /**
-   * @brief Submit one acquire request for @p targets.
-   *
-   * Must be called without holding the manager state lock: coordinator
-   * admission derives the plan under that lock on the caller thread.
-   *
-   * @param targets Non-empty acquire roots; ownership is transferred
-   * @return Non-owning observer of the submitted request
-   *
-   * @throw std::bad_alloc When queueing the request fails
-   */
-  [[nodiscard]] load_handle_type submit_acquire(std::vector<uri> targets);
-
-  /**
    * @brief Immutable producer registry.
    *
    * Declared before `state_` so graph definitions holding non-owning producer
    * pointers are destroyed before the registry they point into.
    */
   detail::producer_registry producers_;
+
+  /**
+   * @brief Slot/version table shared by URI-bound and bindless resources.
+   *
+   * Declared before `state_` so anchor handles may keep slot records alive
+   * after manager destruction through their shared references, while the
+   * table itself is destroyed with the manager.
+   */
+  std::shared_ptr<detail::slot_table> slot_table_;
 
   /** @brief Private committed graph/slots state and its shared lock. */
   state state_;

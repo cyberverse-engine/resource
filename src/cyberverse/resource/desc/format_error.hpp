@@ -56,7 +56,9 @@ enum class format_errc : int {
  * @param value Description-format error
  * @return Error code using `format_category()`
  */
-[[nodiscard]] std::error_code make_error_code(format_errc value) noexcept;
+[[nodiscard]] inline std::error_code make_error_code(format_errc value) noexcept {
+  return std::error_code{ static_cast<int>(value), format_category() };
+}
 
 } // namespace desc
 } // namespace resource

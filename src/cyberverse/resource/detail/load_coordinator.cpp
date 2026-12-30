@@ -31,6 +31,7 @@
 #include "cyberverse/resource/detail/load_plan_build.hpp"
 #include "cyberverse/resource/detail/recipe_definition.hpp"
 #include "cyberverse/resource/detail/recipe_graph.hpp"
+#include "cyberverse/resource/detail/slot_table.hpp"
 #include "cyberverse/resource/producer_base.hpp"
 #include "cyberverse/runtime/execution/error.hpp"
 #include "cyberverse/runtime/execution/scheduler.hpp"
@@ -39,7 +40,10 @@ namespace cyberverse {
 namespace resource {
 namespace detail {
 
-load_coordinator::load_coordinator(manager::state& state) : state_(state) {}
+load_coordinator::load_coordinator(manager::state& state, std::shared_ptr<slot_table> anchor_slots)
+    : state_(state), anchor_slots_(std::move(anchor_slots)) {
+  assert(anchor_slots_ != nullptr);
+}
 
 load_coordinator::~load_coordinator() {
   {
@@ -164,7 +168,7 @@ void load_coordinator::pump() {
           {
             std::shared_lock state_lock(state_.mutex);
             const published_data_lookup published_data = [this](uri target) {
-              return state_.slots.data_of(state_.slots.find(target));
+              return anchor_slots_->published_owner(target);
             };
             switch (next.request.kind) {
             case load_request_kind::update:
@@ -332,20 +336,6 @@ void load_coordinator::on_job_finished(std::uint64_t sequence, load_result resul
   }
 }
 
-std::size_t load_coordinator::active_count() const noexcept {
-  std::lock_guard lock(mutex_);
-  return active_.size();
-}
-
-bool load_coordinator::has_pending() const noexcept {
-  std::lock_guard lock(mutex_);
-  return !pending_.empty();
-}
-
-void load_coordinator::complete(const std::shared_ptr<completion_state_type>& completion, load_result_type result) {
-  completion->set_value(std::move(result));
-}
-
 std::error_code load_coordinator::spawn_job_locked(std::uint64_t sequence) {
   const auto active = active_.find(sequence);
   if (active == active_.end()) {
@@ -444,7 +434,32 @@ std::error_code load_coordinator::commit_plan(const load_job& job) {
   // bad publication set cannot leave the graph changed. Only an update changes
   // definitions/topology; an acquire plan was derived from the committed graph
   // and publishes values without merging that graph back into itself.
+  std::vector<uri> downgraded_uris;
   if (job.request.kind == load_request_kind::update) {
+    // Role changes must be explicit. A terminal recipe may only become
+    // intermediate when no live anchor owns its slot; otherwise existing
+    // anchors would silently point at a resource that no longer accepts
+    // requests. The state unique lock is held here, and make_anchor keeps
+    // its state shared lock across slot creation, so no new URI owner can be
+    // created between this check and the retirement below.
+    for (const auto& definition : job.request.definitions) {
+      if (!definition) {
+        continue;
+      }
+      const recipe_node* existing = state_.graph.find(definition->uri());
+      const desc::recipe_role old_role = existing != nullptr && existing->definition() != nullptr
+                                             ? existing->definition()->role()
+                                             : definition->role();
+      if (old_role == definition->role()) {
+        continue;
+      }
+      if (definition->role() == desc::recipe_role::intermediate) {
+        if (anchor_slots_->uri_slot_has_owners(definition->uri())) {
+          return std::make_error_code(std::errc::device_or_resource_busy);
+        }
+        downgraded_uris.push_back(definition->uri());
+      }
+    }
     if (!state_.graph.merge_sub_graph(plan->sub_graph())) {
       return std::make_error_code(std::errc::invalid_argument);
     }
@@ -454,6 +469,29 @@ std::error_code load_coordinator::commit_plan(const load_job& job) {
     state_.graph.advance_revision();
   }
 
+  for (uri target : downgraded_uris) {
+    // Pre-validation under the state unique lock guarantees the slot is still
+    // unowned here. If a slot appeared concurrently, reject instead of leaving
+    // anchors pointing at a non-persistent slot.
+    if (!anchor_slots_->retire_uri_slot(target)) {
+      return std::make_error_code(std::errc::device_or_resource_busy);
+    }
+  }
+
+  // Only terminal recipes are persistent resources. Ensure their stable URI
+  // slots exist even when this commit produced no new version for them; the
+  // intermediate outputs below stay transient in the load plan.
+  try {
+    state_.graph.for_each_node([this](const recipe_node& node) {
+      const std::shared_ptr<const recipe_definition> definition = node.definition();
+      if (definition && definition->role() == desc::recipe_role::terminal) {
+        anchor_slots_->ensure_uri_slot(node.uri());
+      }
+    });
+  } catch (const std::bad_alloc&) {
+    return std::make_error_code(std::errc::not_enough_memory);
+  }
+
   if (result.values.empty()) {
     return {};
   }
@@ -461,15 +499,22 @@ std::error_code load_coordinator::commit_plan(const load_job& job) {
   // Second half of the transaction; see the TODO above.
   try {
     for (const auto& [target, data] : result.values) {
-      state_.slots.publish(target, data);
+      const recipe_node* node = state_.graph.find(target);
+      if (node == nullptr || node->definition() == nullptr ||
+          node->definition()->role() != desc::recipe_role::terminal) {
+        // Intermediate outputs live only in this plan. They are never
+        // published to a URI slot.
+        continue;
+      }
+      if (!data) {
+        return std::make_error_code(std::errc::invalid_argument);
+      }
+      anchor_slots_->publish(target, data);
     }
   } catch (const std::bad_alloc&) {
     return std::make_error_code(std::errc::not_enough_memory);
   }
 
-  // One commit batch is one published-table version, even when several slots
-  // were replaced. Nothing after this point can fail.
-  state_.slots.advance_generation();
   return {};
 }
 

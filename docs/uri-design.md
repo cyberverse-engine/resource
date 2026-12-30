@@ -12,7 +12,7 @@ URI 层只负责“身份”，不负责“数据”：
 - 把每个唯一文本 intern 成一个进程级、生命周期覆盖整个进程的 handle。
 - 用 32 位 `uno` 提供紧凑、跨线程唯一、可作资源表 key 的编号。
 - 在编译期校验字面量；运行时字面量路径不重复解析。
-- 提供与数据模型一致、可并发读的身份查询；与 `manager`、`asset_lease`、`asset_data` 的加载/发布/回收完全解耦。
+- 提供与数据模型一致、可并发读的身份查询；与 `manager`、anchor 和 owner-only slot table 的加载/发布/回收完全解耦。
 
 明确不做：
 
@@ -32,7 +32,7 @@ uri
  └─ uno uno_                          // 该条目的进程内唯一编号；无效 handle 为 no_uno
 ```
 
-`detail::uri_parts` 是注册表内部不可变载荷（kind/text/org/path/id），只在 `uri.cpp` 中定义，公开头仅前向声明。设计约束：
+`detail::uri_parts` 是注册表内部不可变载荷（kind/text/org/path/id），定义在 `detail/uri_parts.hpp`，由 `uri.hpp` 与注册表实现共享，便于 handle accessor 内联。设计约束：
 
 - 同一精确文本 ⇒ 同一个 `uri_parts` 指针 ⇒ `uri` 相等且 uno 相同。
 - `operator==` 只比较 parts 指针；不同文本不会因为 hash 碰撞而合并。
@@ -43,7 +43,7 @@ uri
 设计理由：
 
 - 指针身份让相等、哈希、查表都变成 O(1)，且不需要在每次访问时回查注册表。
-- intern 让“同一文本一个身份”成为全局保证，避免相同 URI 在 manager/asset_set/recipe graph 中产生不同 key。
+- intern 让“同一文本一个身份”成为全局保证，避免相同 URI 在 manager/anchor set/recipe graph 中产生不同 key。
 - 把 uno 与 parts 分开，使消费者既能用紧凑整数做表 key，又能直接读取文本/kind/org/path。
 
 ## 3. 语法与 kind
@@ -74,10 +74,11 @@ uri
 @binding/org/path                非法（未知 legacy kind）
 ```
 
-`kind` 是 append-only 的规范目录：
+`kind` 是数值稳定的规范目录：
 
 - `kind::undefined == 0`，只用于无效 handle 和工具枚举；URI 解析器拒绝它。
-- 渲染交接 kind：`pso`、`srb`、`texture`、`cpu_buffer`、`gpu_buffer`；通用资产 kind：`mesh` 到 `binary`。
+- 引擎交接 kind：`shader_binding_layout`、`texture`、`cpu_buffer`、`gpu_buffer`；其中 `cpu_buffer` 由 resource 定义，GPU-backed kinds 由 render-core 实现；通用资产 kind：`mesh` 到 `binary`；pipeline kind：`graphics_pipeline`、`compute_pipeline`，追加在 `binary` 之后，使用 `graphics_pipeline` 区分 graphics/compute pipeline。
+- 枚举没有保留数值间隙：`undefined = 0`、`shader_binding_layout = 1`，其余 kind 依目录顺序连续递增。旧名称 `pso` 仍不被接受；此后新增 kind 只追加到末尾，不引入显式跳值。
 - `kind_from_string` 只做精确 lower-case 匹配；`"undefined"` 可被工具解析，但不构成资源 kind。
 - 枚举值只能追加，不能重排/复用；`to_string(kind)` 返回规范名，未知值返回 `"undefined"`。
 
@@ -165,4 +166,4 @@ URI 层只提供身份，不感知：
 4. 注册表条目永不回收；`uri_registry_size()` 单调不减。
 5. 所有 URI accessor 对无效 handle 返回空值/`kind::undefined`，不崩溃。
 6. 解析器是运行时与字面量共享的单一语法来源；两边的接受/拒绝集合必须一致。
-7. `kind` 枚举 append-only；新增 kind 只能追加到 `all_kinds`/枚举末尾。
+7. `kind` 目录从 `undefined = 0` 起连续编号；新增 kind 追加到 `all_kinds`/枚举末尾，不设置保留值间隙。

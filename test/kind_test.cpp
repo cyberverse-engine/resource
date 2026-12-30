@@ -10,6 +10,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <iterator>
 #include <set>
 #include <sstream>
@@ -32,6 +33,26 @@ TEST_CASE("kind catalog round-trips through canonical names", "[resource][kind]"
     REQUIRE(parsed.has_value());
     REQUIRE(*parsed == value);
   }
+}
+
+TEST_CASE("kind catalog distinguishes pipeline and binding layout kinds", "[resource][kind]") {
+  REQUIRE(kind_from_string("graphics_pipeline") == kind::graphics_pipeline);
+  REQUIRE(kind_from_string("compute_pipeline") == kind::compute_pipeline);
+  REQUIRE(kind_from_string("shader_binding_layout") == kind::shader_binding_layout);
+  REQUIRE(kind::graphics_pipeline != kind::compute_pipeline);
+  REQUIRE(static_cast<int>(kind::shader_binding_layout) == 1);
+  REQUIRE(static_cast<int>(kind::texture) == 2);
+  REQUIRE(is_valid(kind::graphics_pipeline));
+  REQUIRE(is_valid(kind::compute_pipeline));
+  REQUIRE_FALSE(kind_from_string("pso").has_value());
+  REQUIRE_FALSE(kind_from_string("srb").has_value());
+}
+
+TEST_CASE("kind catalog reserves no numeric gaps", "[resource][kind]") {
+  for (std::size_t index = 0; index < kind_count; ++index) {
+    REQUIRE(static_cast<std::size_t>(all_kinds[index]) == index);
+  }
+  REQUIRE(static_cast<int>(kind::shader_binding_layout) == 1);
 }
 
 TEST_CASE("kind validity excludes undefined", "[resource][kind]") {

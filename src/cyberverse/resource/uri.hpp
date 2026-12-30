@@ -18,8 +18,9 @@
 #include <string_view>
 #include <system_error>
 
+#include "cyberverse/resource/detail/uri_parts.hpp"
 #include "cyberverse/resource/kind.hpp"
-#include "cyberverse/resource/uno.hpp"
+#include "cyberverse/resource/types.hpp"
 #include "cyberverse/resource/uri_literal.hpp"
 
 namespace cyberverse {
@@ -28,8 +29,6 @@ namespace resource {
 class uri;
 
 namespace detail {
-struct uri_parts;
-
 /**
  * @brief Internal registration fast path used by make_uri(uri_literal).
  *
@@ -83,29 +82,37 @@ public:
   [[nodiscard]] uno uno() const noexcept { return uno_; }
 
   /** @brief Whether this handle refers to a registered URI. */
-  [[nodiscard]] bool is_valid() const noexcept;
+  [[nodiscard]] bool is_valid() const noexcept { return parts_ != nullptr; }
 
   /** @brief Explicit bool conversion; true when the handle is valid. */
-  [[nodiscard]] explicit operator bool() const noexcept;
+  [[nodiscard]] explicit operator bool() const noexcept { return is_valid(); }
 
   /**
    * @brief Resource kind.
    *
    * @return Kind, or kind::undefined for an invalid handle
    */
-  [[nodiscard]] resource::kind kind() const noexcept;
+  [[nodiscard]] resource::kind kind() const noexcept {
+    return parts_ != nullptr ? parts_->kind : resource::kind::undefined;
+  }
 
   /** @brief Organization component exactly as registered; empty when invalid. */
-  [[nodiscard]] std::string_view org() const noexcept;
+  [[nodiscard]] std::string_view org() const noexcept {
+    return parts_ != nullptr ? std::string_view{ parts_->org } : std::string_view{};
+  }
 
   /** @brief Path component exactly as registered; empty when invalid. */
-  [[nodiscard]] std::string_view path() const noexcept;
+  [[nodiscard]] std::string_view path() const noexcept {
+    return parts_ != nullptr ? std::string_view{ parts_->path } : std::string_view{};
+  }
 
   /** @brief Exact registered URI text; empty when invalid. */
-  [[nodiscard]] std::string_view text() const noexcept;
+  [[nodiscard]] std::string_view text() const noexcept {
+    return parts_ != nullptr ? std::string_view{ parts_->text } : std::string_view{};
+  }
 
   /** @brief Exact registered URI text as an owning string. */
-  [[nodiscard]] std::string to_string() const;
+  [[nodiscard]] std::string to_string() const { return std::string{ text() }; }
 
   /**
    * @brief Hash used by URI-keyed containers.
@@ -120,14 +127,14 @@ public:
    * Handles compare equal exactly when they refer to the same registration;
    * all invalid handles compare equal.
    */
-  friend bool operator==(uri lhs, uri rhs) noexcept;
+  friend bool operator==(uri lhs, uri rhs) noexcept { return lhs.parts_ == rhs.parts_; }
 
 private:
   friend std::expected<uri, std::error_code> make_uri(std::string_view text);
   friend uri
   detail::make_uri_from_parts(resource::kind kind, std::string_view text, std::string_view org, std::string_view path);
 
-  uri(const detail::uri_parts* parts, resource::uno id) noexcept;
+  uri(const detail::uri_parts* parts, resource::uno id) noexcept : parts_{ parts }, uno_{ id } {}
 
   const detail::uri_parts* parts_ = nullptr;
   resource::uno uno_ = no_uno;

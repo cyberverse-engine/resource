@@ -41,7 +41,9 @@ enum class errc {
 [[nodiscard]] const std::error_category& error_category() noexcept;
 
 /** @brief Build a resource error code. */
-[[nodiscard]] std::error_code make_error_code(errc error) noexcept;
+[[nodiscard]] inline std::error_code make_error_code(errc error) noexcept {
+  return std::error_code{ static_cast<int>(error), error_category() };
+}
 
 /** @brief Human-readable resource error name. */
 [[nodiscard]] constexpr std::string_view to_string(errc error) noexcept {

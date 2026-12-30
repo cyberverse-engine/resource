@@ -17,10 +17,10 @@
 #include <span>
 #include <system_error>
 
-#include "cyberverse/resource/asset_data.hpp"
 #include "cyberverse/resource/detail/load_plan.hpp"
 #include "cyberverse/resource/detail/load_request.hpp"
 #include "cyberverse/resource/detail/recipe_graph.hpp"
+#include "cyberverse/resource/shared_owner.hpp"
 #include "cyberverse/resource/uri.hpp"
 
 namespace cyberverse {
@@ -43,6 +43,8 @@ enum class load_plan_error_reason : std::uint8_t {
   missing_definition,
   /** @brief The derived plan failed final plan validation. */
   invalid_plan,
+  /** @brief An acquire target is not a terminal recipe. */
+  non_terminal_target,
 };
 
 /**
@@ -67,7 +69,7 @@ struct load_plan_error {
 };
 
 /** @brief Published-data lookup used while pinning materialized inputs. */
-using published_data_lookup = std::function<std::shared_ptr<asset_data>(uri)>;
+using published_data_lookup = std::function<std::shared_ptr<const shared_owner>(uri)>;
 
 /**
  * @brief Derive a validated immutable load plan for one update request.

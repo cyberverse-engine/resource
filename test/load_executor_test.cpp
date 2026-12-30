@@ -54,30 +54,13 @@ struct wrong_data_stub {
 
 } // namespace load_executor_test
 
-namespace cyberverse {
-namespace resource {
-
-template <>
-struct asset_data_impl_type<kind::material> {
-  using type = load_executor_test::material_data_stub;
-};
-
-template <>
-struct asset_data_impl_type<kind::texture> {
-  using type = load_executor_test::wrong_data_stub;
-};
-
-} // namespace resource
-} // namespace cyberverse
-
 namespace {
 
-using cyberverse::resource::asset_data;
-using cyberverse::resource::create_kind;
 using cyberverse::resource::kind;
-using cyberverse::resource::make_asset_data;
+using cyberverse::resource::make_shared_owner;
 using cyberverse::resource::must_make_uri;
 using cyberverse::resource::producer_base;
+using cyberverse::resource::shared_owner;
 using cyberverse::resource::uri;
 using cyberverse::resource::desc::producer;
 using cyberverse::resource::desc::recipe_role;
@@ -118,7 +101,7 @@ public:
     success,
     /** @brief Throw a runtime_error immediately. */
     throw_now,
-    /** @brief Return a null asset_data. */
+    /** @brief Return a null owner. */
     null_result,
     /** @brief Wait until `expected` concurrent calls arrived, then succeed. */
     rendezvous,
@@ -145,9 +128,9 @@ public:
       std::lock_guard lock(input_mutex);
       last_input_names.clear();
       last_input_values.clear();
-      for (const auto& [name, data] : inputs) {
-        last_input_names.push_back(name);
-        last_input_values.push_back(data);
+      for (const producer_base::input_data_type& input : inputs) {
+        last_input_names.push_back(input.name);
+        last_input_values.push_back(input.value);
       }
     }
     switch (mode) {
@@ -191,12 +174,13 @@ public:
       break;
     }
     case behavior::wrong_kind:
-      co_return make_asset_data<kind::texture>(create_kind::recipe, load_executor_test::wrong_data_stub{ .value = 9 });
+      co_return cyberverse::resource::make_shared_owner(
+          std::make_shared<load_executor_test::wrong_data_stub>(load_executor_test::wrong_data_stub{ .value = 9 }));
     case behavior::success:
       break;
     }
-    co_return make_asset_data<kind::material>(create_kind::recipe,
-                                              load_executor_test::material_data_stub{ .value = 1 });
+    co_return cyberverse::resource::make_shared_owner(
+        std::make_shared<load_executor_test::material_data_stub>(load_executor_test::material_data_stub{ .value = 1 }));
   }
 
   /** @brief Selected behavior for the next calls. */
@@ -216,7 +200,7 @@ public:
   /** @brief Input names captured by the most recent execute() call. */
   mutable std::mutex input_mutex;
   mutable std::vector<std::string> last_input_names;
-  mutable std::vector<std::shared_ptr<asset_data>> last_input_values;
+  mutable std::vector<std::shared_ptr<const cyberverse::resource::shared_owner>> last_input_values;
 };
 
 /** @brief Build one immutable definition with the standard test producer. */
@@ -225,7 +209,7 @@ make_definition(uri target, std::vector<recipe_definition::dependency_type> depe
   return std::make_shared<const recipe_definition>(
       target,
       target.kind(),
-      recipe_role::intermediate,
+      recipe_role::terminal,
       std::move(dependencies),
       producer,
       cyberverse::resource::desc::producer{ .id = "test.producer", .version = 1, .params = {} });
@@ -334,8 +318,8 @@ TEST_CASE("build_execution_layout keeps materialized dependencies out of the wav
   const uri input = must_make_uri("@material/cyberverse-engine/layout_materialized");
   const uri target = must_make_uri("@material/cyberverse-engine/layout_consumer");
 
-  const auto value =
-      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 7 });
+  const auto value = make_shared_owner(
+      std::make_shared<load_executor_test::material_data_stub>(load_executor_test::material_data_stub{ .value = 7 }));
   const auto plan =
       make_plan({ make_definition(input, {}, &producer), make_definition(target, { { "input", input } }, &producer) },
                 { target },
@@ -543,8 +527,8 @@ TEST_CASE("async_evaluate_plan passes pinned materialized inputs", "[resource][e
   executor_producer producer;
   const uri input = must_make_uri("@material/cyberverse-engine/exec_materialized_input");
   const uri target = must_make_uri("@material/cyberverse-engine/exec_materialized_target");
-  const auto pinned =
-      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 41 });
+  const auto pinned = make_shared_owner(
+      std::make_shared<load_executor_test::material_data_stub>(load_executor_test::material_data_stub{ .value = 41 }));
   const auto plan =
       make_plan({ make_definition(input, {}, &producer), make_definition(target, { { "input", input } }, &producer) },
                 { target },
@@ -659,7 +643,7 @@ TEST_CASE("async_evaluate_plan cancels between waves", "[resource][executor]") {
   CHECK(blocking.observed_stop.load());
 }
 
-TEST_CASE("async_evaluate_plan rejects a producer output of the wrong kind", "[resource][executor]") {
+TEST_CASE("async_evaluate_plan assigns the recipe kind to a producer owner", "[resource][executor]") {
   executor_producer producer;
   producer.mode = executor_producer::behavior::wrong_kind;
   const uri target = must_make_uri("@material/cyberverse-engine/exec_wrong_kind");
@@ -670,8 +654,10 @@ TEST_CASE("async_evaluate_plan rejects a producer output of the wrong kind", "[r
   auto sched_scope = sched.make_scope();
   REQUIRE(sched_scope.has_value());
   const load_result result = run_plan(plan, sched_scope->scheduler().value());
-  CHECK(result.error == std::make_error_code(std::errc::invalid_argument));
-  CHECK(result.values.empty());
+  REQUIRE_FALSE(result.error);
+  REQUIRE(result.values.contains(target));
+  REQUIRE(result.values.at(target) != nullptr);
+  CHECK(result.values.at(target)->cast<load_executor_test::material_data_stub>() == nullptr);
 }
 
 TEST_CASE("build_acquire_plan loads a missing target closure", "[resource][executor]") {
@@ -683,7 +669,7 @@ TEST_CASE("build_acquire_plan loads a missing target closure", "[resource][execu
                             make_definition(b, { { "input", c } }, &producer),
                             make_definition(c, {}, &producer) });
 
-  const published_data_lookup published = [](uri) -> std::shared_ptr<asset_data> {
+  const published_data_lookup published = [](uri) -> std::shared_ptr<const shared_owner> {
     return {};
   };
   const std::array<uri, 1> targets{ a };
@@ -722,10 +708,10 @@ TEST_CASE("build_acquire_plan materializes a published dependency", "[resource][
   auto graph =
       make_graph({ make_definition(target, { { "input", input } }, &producer), make_definition(input, {}, &producer) });
 
-  const auto input_value =
-      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 7 });
-  const published_data_lookup published = [input, input_value](uri queried) -> std::shared_ptr<asset_data> {
-    return queried == input ? input_value : std::shared_ptr<asset_data>{};
+  const auto input_value = make_shared_owner(
+      std::make_shared<load_executor_test::material_data_stub>(load_executor_test::material_data_stub{ .value = 7 }));
+  const published_data_lookup published = [input, input_value](uri queried) -> std::shared_ptr<const shared_owner> {
+    return queried == input ? input_value : std::shared_ptr<const shared_owner>{};
   };
 
   const std::array<uri, 1> targets{ target };
@@ -765,10 +751,10 @@ TEST_CASE("build_acquire_plan reloads a dependency subtree with missing data", "
 
   // b is published, but its dependency c is not, so b's value may be stale and
   // b must be reloaded together with c instead of being pinned as an input.
-  const auto b_value =
-      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 3 });
-  const published_data_lookup published = [b, b_value](uri queried) -> std::shared_ptr<asset_data> {
-    return queried == b ? b_value : std::shared_ptr<asset_data>{};
+  const auto b_value = make_shared_owner(
+      std::make_shared<load_executor_test::material_data_stub>(load_executor_test::material_data_stub{ .value = 3 }));
+  const published_data_lookup published = [b, b_value](uri queried) -> std::shared_ptr<const shared_owner> {
+    return queried == b ? b_value : std::shared_ptr<const shared_owner>{};
   };
 
   const std::array<uri, 1> targets{ a };
@@ -788,10 +774,10 @@ TEST_CASE("build_acquire_plan skips published targets and keeps dependents out",
   auto graph = make_graph(
       { make_definition(target, {}, &producer), make_definition(dependent, { { "input", target } }, &producer) });
 
-  const auto target_value =
-      make_asset_data<kind::material>(create_kind::manual, load_executor_test::material_data_stub{ .value = 5 });
-  const published_data_lookup published = [target, target_value](uri queried) -> std::shared_ptr<asset_data> {
-    return queried == target ? target_value : std::shared_ptr<asset_data>{};
+  const auto target_value = make_shared_owner(
+      std::make_shared<load_executor_test::material_data_stub>(load_executor_test::material_data_stub{ .value = 5 }));
+  const published_data_lookup published = [target, target_value](uri queried) -> std::shared_ptr<const shared_owner> {
+    return queried == target ? target_value : std::shared_ptr<const shared_owner>{};
   };
   const std::array<uri, 1> targets{ target };
 
@@ -806,7 +792,7 @@ TEST_CASE("build_acquire_plan skips published targets and keeps dependents out",
   }
 
   {
-    const published_data_lookup empty = [](uri) -> std::shared_ptr<asset_data> {
+    const published_data_lookup empty = [](uri) -> std::shared_ptr<const shared_owner> {
       return {};
     };
     const auto missing = build_acquire_plan(*graph, std::span<const uri>{ targets }, empty);
@@ -821,7 +807,7 @@ TEST_CASE("build_acquire_plan skips published targets and keeps dependents out",
 TEST_CASE("build_acquire_plan rejects an unknown target", "[resource][executor]") {
   const auto graph = std::make_unique<recipe_graph>();
   const uri missing = must_make_uri("@material/cyberverse-engine/acquire_missing");
-  const published_data_lookup empty = [](uri) -> std::shared_ptr<asset_data> {
+  const published_data_lookup empty = [](uri) -> std::shared_ptr<const shared_owner> {
     return {};
   };
   const std::array<uri, 1> targets{ missing };
@@ -837,7 +823,7 @@ TEST_CASE("build_acquire_plan deduplicates targets", "[resource][executor]") {
   executor_producer producer;
   const uri target = must_make_uri("@material/cyberverse-engine/acquire_duplicate");
   auto graph = make_graph({ make_definition(target, {}, &producer) });
-  const published_data_lookup empty = [](uri) -> std::shared_ptr<asset_data> {
+  const published_data_lookup empty = [](uri) -> std::shared_ptr<const shared_owner> {
     return {};
   };
   const std::array<uri, 3> targets{ target, target, target };

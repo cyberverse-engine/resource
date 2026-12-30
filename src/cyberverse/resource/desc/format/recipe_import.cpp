@@ -47,8 +47,6 @@ const std::error_category& recipe_category() noexcept {
   return instance;
 }
 
-std::error_code make_error_code(recipe_errc value) noexcept { return { static_cast<int>(value), recipe_category() }; }
-
 } // namespace desc
 } // namespace resource
 } // namespace cyberverse

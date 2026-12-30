@@ -17,27 +17,6 @@ namespace cyberverse {
 namespace resource {
 namespace detail {
 
-bool load_claims::conflicts_with(const load_claims& other) const noexcept {
-  // A write conflicts with any access to the same URI in the other claim:
-  // concurrent readers of a value that this job replaces are not safe.
-  for (uri written : writes) {
-    if (other.reads.contains(written) || other.writes.contains(written)) {
-      return true;
-    }
-  }
-
-  // A read conflicts when the other job writes the exact value being read. The
-  // write/write and read/write cases from this side were covered above; this
-  // loop supplies the symmetric read/write case.
-  for (uri read : reads) {
-    if (other.writes.contains(read)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
 load_claims derive_load_claims(const load_plan& plan) {
   load_claims claims;
   plan.sub_graph().for_each_node([&](const recipe_node& node) {

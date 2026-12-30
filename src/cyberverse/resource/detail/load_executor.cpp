@@ -67,7 +67,7 @@ namespace {
 stdexec::task<void> async_evaluate_node(const load_plan& plan,
                                         uri target,
                                         const std::unordered_map<uri, std::size_t>& index,
-                                        std::span<std::shared_ptr<asset_data>> values) {
+                                        std::span<std::shared_ptr<const shared_owner>> values) {
   const recipe_node* node = plan.sub_graph().find(target);
   if (node == nullptr || !node->definition()) {
     throw_load_error(std::errc::no_such_file_or_directory);
@@ -82,7 +82,7 @@ stdexec::task<void> async_evaluate_node(const load_plan& plan,
   std::vector<producer_base::input_data_type> inputs;
   inputs.reserve(definition->dependencies().size());
   for (const recipe_definition::dependency_type& dependency : definition->dependencies()) {
-    std::shared_ptr<asset_data> input;
+    std::shared_ptr<const shared_owner> input;
     const auto produced = index.find(dependency.uri);
     if (produced != index.end()) {
       input = values[produced->second];
@@ -95,17 +95,18 @@ stdexec::task<void> async_evaluate_node(const load_plan& plan,
     if (!input) {
       throw_load_error(std::errc::no_such_file_or_directory);
     }
-    inputs.emplace_back(dependency.name, std::move(input));
+    inputs.push_back(producer_base::input_data_type{
+        .name = dependency.name,
+        .kind = dependency.uri.kind(),
+        .value = std::move(input),
+    });
   }
 
   const desc::producer_params params = definition->producer_desc().params.value_or(desc::producer_params{});
-  std::shared_ptr<asset_data> produced =
+  std::shared_ptr<const shared_owner> produced =
       co_await producer->execute(definition->producer_desc().version, params, std::span{ inputs });
   if (!produced) {
     throw_load_error(std::errc::io_error);
-  }
-  if (produced->kind() != target.kind()) {
-    throw_load_error(std::errc::invalid_argument);
   }
   values[index.at(target)] = std::move(produced);
 }
@@ -187,7 +188,7 @@ stdexec::task<load_result> async_evaluate_plan(std::shared_ptr<const load_plan> 
   // Result slots are indexed by load_order(), so nodes never insert into a
   // shared map concurrently. The wave join provides the happens-before edge
   // that lets the next wave read the slots.
-  std::vector<std::shared_ptr<asset_data>> values(total);
+  std::vector<std::shared_ptr<const shared_owner>> values(total);
   std::size_t completed = 0;
 
   for (const std::vector<uri>& wave : layout.waves) {

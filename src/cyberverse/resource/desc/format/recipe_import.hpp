@@ -56,7 +56,9 @@ enum class recipe_errc : int {
  * @param value Recipe import error
  * @return Error code using `recipe_category()`
  */
-[[nodiscard]] std::error_code make_error_code(recipe_errc value) noexcept;
+[[nodiscard]] inline std::error_code make_error_code(recipe_errc value) noexcept {
+  return std::error_code{ static_cast<int>(value), recipe_category() };
+}
 
 /**
  * @brief One human-readable import failure.

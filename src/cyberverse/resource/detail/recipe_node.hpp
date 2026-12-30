@@ -17,8 +17,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "cyberverse/resource/types.hpp"
 #include "cyberverse/resource/uri.hpp"
-#include "cyberverse/resource/version.hpp"
 
 namespace cyberverse {
 namespace resource {

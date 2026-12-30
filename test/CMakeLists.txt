@@ -16,9 +16,11 @@ FetchContent_MakeAvailable(Catch2)
 # below. Decoder/importer sources are added only when their optional targets
 # are enabled.
 set(CYBERVERSE_RESOURCE_TEST_SOURCES
+  anchor_test.cpp
   kind_test.cpp
   load_executor_test.cpp
   resource_model_test.cpp
+  shared_owner_test.cpp
   uri_test.cpp
 )
 
@@ -49,10 +51,23 @@ if(CYBERVERSE_RESOURCE_WITH_JSON)
   target_link_libraries(cyberverse_resource_tests PRIVATE cyberverse::resource::recipe_json)
 endif()
 
-# The data model must not require RTTI: asset_data::cast() is a kind tag check,
-# not a dynamic_cast. Build a compile-only OBJECT library with RTTI disabled so
-# the public headers are verified in that configuration. An OBJECT library has
-# no link step, so the probe needs no main.
+# Closing the process-wide scheduler is irreversible. Keep this lifecycle test
+# in its own executable so it cannot affect the main test process.
+add_executable(
+  cyberverse_resource_lifecycle_tests
+  manager_lifecycle_test.cpp
+)
+target_link_libraries(
+  cyberverse_resource_lifecycle_tests
+  PRIVATE
+  cyberverse::resource::static_lib
+  Catch2::Catch2WithMain
+)
+
+# The data model must not require RTTI: shared_owner's
+# typed access check a type token, not dynamic_cast. Build a compile-only OBJECT
+# library with RTTI disabled so the public headers are verified in that
+# configuration. An OBJECT library has no link step, so the probe needs no main.
 add_library(cyberverse_resource_rtti_free_probe OBJECT rtti_free_compile.cpp)
 target_link_libraries(cyberverse_resource_rtti_free_probe PRIVATE cyberverse::resource::static_lib)
 if(MSVC)
@@ -64,6 +79,7 @@ endif()
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 include(Catch)
 catch_discover_tests(cyberverse_resource_tests PROPERTIES SKIP_RETURN_CODE 4)
+catch_discover_tests(cyberverse_resource_lifecycle_tests PROPERTIES SKIP_RETURN_CODE 4)
 
 # The invalid literal must fail to compile. -fsyntax-only avoids producing an
 # object; WILL_FAIL makes the compiler's non-zero exit a passing CTest result.

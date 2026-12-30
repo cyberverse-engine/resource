@@ -16,8 +16,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cyberverse/resource/asset_data.hpp"
 #include "cyberverse/resource/detail/recipe_graph.hpp"
+#include "cyberverse/resource/shared_owner.hpp"
 #include "cyberverse/resource/uri.hpp"
 
 namespace cyberverse {
@@ -32,7 +32,7 @@ namespace detail {
  * update or acquire operation (a forced reload will follow the same shape),
  * then consumed without consulting the live graph or the manager: the subgraph carries definitions for every node in
  * the closure (commit applies the whole subgraph), and the input map keeps the
- * exact `asset_data` instances alive through `shared_ptr`. Each definition
+ * exact `shared_owner` instances alive through `shared_ptr`. Each definition
  * records its output `kind` and its named dependencies; the node adjacency and
  * the definition must agree on both the names and the dependency URIs.
  *
@@ -71,7 +71,7 @@ public:
   using uri_set = std::unordered_set<uri>;
 
   /** @brief Materialized dependency values keyed by dependency URI. */
-  using input_map = std::unordered_map<uri, std::shared_ptr<asset_data>>;
+  using input_map = std::unordered_map<uri, std::shared_ptr<const shared_owner>>;
 
   /**
    * @brief Build and validate a load plan.
@@ -133,7 +133,7 @@ public:
   /**
    * @brief Pinned values of dependencies that this plan does not produce.
    *
-   * @return Dependency URI to asset-data map
+   * @return Dependency URI to shared-owner map
    */
   [[nodiscard]] const input_map& materialized_inputs() const noexcept { return materialized_inputs_; }
 

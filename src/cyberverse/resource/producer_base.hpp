@@ -20,12 +20,31 @@
 
 #include <stdexec/execution.hpp>
 
-#include "cyberverse/resource/asset_data.hpp"
 #include "cyberverse/resource/desc/recipe.hpp"
 #include "cyberverse/resource/kind.hpp"
+#include "cyberverse/resource/shared_owner.hpp"
 
 namespace cyberverse {
 namespace resource {
+
+/**
+ * @brief One materialized dependency passed to a producer.
+ *
+ * `name` is the producer input port, `kind` is the dependency URI's catalog
+ * kind from the recipe definition, and `value` is the concrete type-erased
+ * content version (a shared_owner). Producers perform typed access through
+ * `value->cast<T>()`; they do not receive manager publication records.
+ */
+struct producer_input {
+  /** @brief Producer input port name. */
+  std::string name;
+
+  /** @brief Recipe dependency catalog kind. */
+  resource::kind kind = resource::kind::undefined;
+
+  /** @brief Concrete type-erased content version. */
+  std::shared_ptr<const shared_owner> value;
+};
 
 /**
  * @brief Public base class for one producer implementation.
@@ -48,11 +67,16 @@ public:
   /** @brief One declared input: producer port name and dependency kind. */
   using input_declaration_type = std::tuple<std::string, resource::kind>;
 
-  /** @brief One materialized input: producer port name and asset value. */
-  using input_data_type = std::tuple<std::string, std::shared_ptr<asset_data>>;
+  /** @brief One materialized input: port name, recipe kind, and owner. */
+  using input_data_type = producer_input;
 
-  /** @brief Asynchronous result of one producer invocation. */
-  using task_type = stdexec::task<std::shared_ptr<asset_data>>;
+  /**
+   * @brief Asynchronous result of one producer invocation.
+   *
+   * The recipe node's URI/definition supplies the output kind separately.
+   * Producers return only a concrete owner; no asset record wraps it.
+   */
+  using task_type = stdexec::task<std::shared_ptr<const shared_owner>>;
 
   virtual ~producer_base() = default;
 
@@ -86,7 +110,7 @@ public:
    * @param params Type-erased parameters matched by the caller's prior validate()
    * @param inputs Non-owning named input values; valid until the returned task
    *        completes
-   * @return Sender completing with the produced asset data
+   * @return Sender completing with the produced concrete shared owner
    *
    * @note Input names are unique and match the declarations passed to
    *       validate(). The span itself is borrowed; copy tuples if the task needs

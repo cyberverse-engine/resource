@@ -11,7 +11,6 @@
 #pragma once
 
 #include <cstddef>
-#include <expected>
 #include <string_view>
 
 #include "cyberverse/resource/detail/uri_syntax.hpp"

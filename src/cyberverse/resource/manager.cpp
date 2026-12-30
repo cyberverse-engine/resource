@@ -22,9 +22,10 @@
 #include <utility>
 #include <vector>
 
-#include "cyberverse/resource/asset_lease.hpp"
 #include "cyberverse/resource/detail/load_coordinator.hpp"
 #include "cyberverse/resource/detail/recipe_definition.hpp"
+#include "cyberverse/resource/detail/slot.hpp"
+#include "cyberverse/resource/detail/slot_table.hpp"
 
 namespace cyberverse {
 namespace resource {
@@ -42,112 +43,47 @@ using load_result_type = std::expected<void, std::error_code>;
 
 } // namespace
 
-manager::manager() : manager(producer_map_type{}) {}
-
 manager::manager(producer_map_type producers)
-    : producers_(std::move(producers)), coordinator_(std::make_unique<detail::load_coordinator>(state_)) {}
+    : producers_(std::move(producers))
+    , slot_table_(std::make_shared<detail::slot_table>())
+    , coordinator_(std::make_unique<detail::load_coordinator>(state_, slot_table_)) {}
 
 manager::~manager() = default;
 
-std::size_t manager::asset_use_count(uri target) const {
-  std::shared_lock lock(state_.mutex);
-  return state_.slots.use_count(target);
+std::shared_ptr<const snapshot> manager::pin(std::span<const anchor_handle> anchors) const {
+  // Frame pinning is also a safe maintenance point for slots whose last
+  // logical owner was released. Anchors in `anchors` still hold their owners,
+  // so only unrelated zero-owner slots can be reclaimed here.
+  slot_table_->reap_pending();
+
+  // The snapshot constructor is private to the manager; allocating it from
+  // this member keeps the table-produced data encapsulated.
+  return std::shared_ptr<const snapshot>{ new snapshot{ slot_table_->pin(anchors) } };
 }
 
-std::tuple<asset_lease, manager::load_handle_type> manager::acquire(uri target) {
-  asset_lease lease;
-  bool needs_load = false;
+manager::load_handle_type manager::spawn_load(uri target) { return spawn_load(std::span<const uri>{ &target, 1 }); }
 
-  const auto attach = [&](const std::shared_ptr<detail::asset_slot>& slot_entry) {
-    lease.add(target, slot_entry);
-    needs_load = detail::asset_slot_set::data_of(slot_entry) == nullptr;
-  };
-
-  bool found = false;
-  {
-    std::shared_lock lock(state_.mutex);
-    auto slot_entry = state_.slots.find(target);
-    if (slot_entry != nullptr) {
-      found = true;
-      attach(slot_entry);
-    }
-  }
-
-  if (!found) {
-    // The slot is missing, so the insert needs the write lock. The released
-    // shared lock was held only for the failed lookup; no demand exists for
-    // this target yet, so a concurrent reaping pass may have done anything in
-    // between and the insert below is still correct.
-    std::unique_lock lock(state_.mutex);
-    attach(state_.slots.find_or_create(target));
-  }
-
-  if (!needs_load) {
-    return { std::move(lease), make_completed_load({}) };
-  }
-
-  // The state lock is released before submission: coordinator admission
-  // derives the acquire plan under that same lock on this thread.
-  return { std::move(lease), submit_acquire({ target }) };
-}
-
-std::tuple<asset_lease, manager::load_handle_type> manager::acquire(std::span<const uri> targets) {
+manager::load_handle_type manager::spawn_load(std::span<const uri> targets) {
   if (targets.empty()) {
-    return { asset_lease{}, manager::load_handle_type{} };
+    return make_completed_load({});
   }
 
-  asset_lease lease;
-  std::vector<uri> needs_load;
-  needs_load.reserve(targets.size());
-
-  std::size_t index = 0;
-  {
-    std::shared_lock lock(state_.mutex);
-    for (; index < targets.size(); ++index) {
-      const uri target = targets[index];
-      if (lease.contains(target)) {
-        continue;
-      }
-      auto slot_entry = state_.slots.find(target);
-      if (slot_entry == nullptr) {
-        break;
-      }
-      lease.add(target, slot_entry);
-      if (detail::asset_slot_set::data_of(slot_entry) == nullptr) {
-        needs_load.push_back(target);
-      }
+  std::vector<uri> unique;
+  unique.reserve(targets.size());
+  std::unordered_set<uri> seen;
+  seen.reserve(targets.size());
+  for (uri target : targets) {
+    if (!target.is_valid()) {
+      return make_completed_load(std::unexpected(std::make_error_code(std::errc::invalid_argument)));
+    }
+    if (seen.insert(target).second) {
+      unique.push_back(target);
     }
   }
 
-  if (index < targets.size()) {
-    // Continue under the write lock from the first miss. The demand references
-    // taken above keep their slots out of the reaping pass, so the hand-off is
-    // safe; the remaining targets may need insertion. Duplicates of already
-    // leased URIs are skipped because the lease is keyed by URI.
-    std::unique_lock lock(state_.mutex);
-    for (; index < targets.size(); ++index) {
-      const uri target = targets[index];
-      if (lease.contains(target)) {
-        continue;
-      }
-      auto slot_entry = state_.slots.find_or_create(target);
-      lease.add(target, slot_entry);
-      if (detail::asset_slot_set::data_of(slot_entry) == nullptr) {
-        needs_load.push_back(target);
-      }
-    }
-  }
-
-  if (needs_load.empty()) {
-    return { std::move(lease), make_completed_load({}) };
-  }
-  return { std::move(lease), submit_acquire(std::move(needs_load)) };
-}
-
-manager::load_handle_type manager::submit_acquire(std::vector<uri> targets) {
   detail::load_request request;
   request.kind = detail::load_request_kind::acquire;
-  request.targets = std::move(targets);
+  request.targets = unique;
   return coordinator_->spawn_load(std::move(request));
 }
 

@@ -5,6 +5,10 @@
 > 设计见 [load-design.md](load-design.md)；实现现状见 [load-module.md](load-module.md)。
 >
 > 优先级：**P0** 阻塞主线；**P1** 功能/正确性；**P2** 优化/可观测性。已完成项不在此列出。
+>
+> 2026-12-29：`asset_data` bridge 已删除；load plan/result/executor 与 producer
+> 均为 owner-only。以下剩余项中的 acquire/asset 表述均指内部 load-only 语义或
+> 历史设计，不再是公开 manager API。
 
 ## P0：事务与失败域
 
@@ -16,7 +20,7 @@
 
 ### L2 事务流水线
 
-- **要做**：明确 stage→admission→execution→commit 的顺序与锁边界；commit 只在 execution 成功后；update 应用 graph delta，acquire 只发布；预分配 commit 所需对象。
+- **要做**：明确 stage→admission→execution→commit 的顺序与锁边界；commit 只在 execution 成功后；update 应用 graph delta，load-only 只发布；预分配 commit 所需对象。
 - **验收**：执行失败/取消不 commit；commit 失败不留半更新；执行期间不持 manager 大锁。
 
 ### L3 batch all-or-none 与失败分类
@@ -27,7 +31,7 @@
 ### L4 旧 graph / old instance 可见性
 
 - **要做**：commit 成功前旧 graph/instance 保持可见；失败/取消保留 last-known-good；未执行节点的 graph 变更随 batch 提交，后续加载失败按普通失败处理（在 gated 范围定义内）。
-- **验收**：失败后 `get`/generation/asset_set 看到旧值；旧 instance 不被回收。
+- **验收**：失败后 typed `get<T>`/anchor snapshot 看到旧值；旧 instance 不被回收。
 
 ### L5 graph delta 与 base epoch
 
@@ -36,6 +40,9 @@
 
 ### L6 commit 原子性与回滚
 
+- **状态（2026-12-30）**：暂不单独设计；并入后续多版本数据/graph 存储重写，见
+  [next-todo.md](next-todo.md) §0.2。当前接受 commit 的 basic guarantee，不在
+  本轮增加 staged rollback。
 - **现状**：`commit_plan` 先 `merge_sub_graph` 再 `publish`；merge 预检后 apply 只给 basic guarantee，publish 中途 `bad_alloc` 会留下部分 slot；generation 不推进但 graph/slots 可能部分改变。`TODO(transaction)` 在 `commit_plan` 中。
 - **要做**：定义预分配、回滚或“先验证后交换”的提交事务；失败注入测试；旧 graph 仍可用。
 - **验收**：merge/发布失败不会留下半更新 graph/slots；generation 只在完整成功后推进。
@@ -50,13 +57,13 @@
 
 ### L8 求值流水线
 
-- **现状**：producer `execute` 直接返回 `shared_ptr<asset_data>`；没有 intermediate cache/any_value 层。
+- **现状**：producer `execute` 返回 `shared_ptr<const shared_owner>`，输入为 `producer_input{name, kind, owner}`；load executor 的结果槽也是 owner，不再包装 asset_data。commit 只把 terminal 输出发布到唯一 slot table；intermediate 输出只保留在 plan 内，公开 load 不接受 intermediate target。没有 intermediate cache/any_value 层。
 - **要做**：定义 stage→execution→any_value→（terminal commit）instance 的数据流；所有被求值节点 materialize any_value；intermediate 不进 manager asset 表。
 - **验收**：terminal 与 intermediate 双角色节点可复用已发布 terminal 的 any_value，不隐式增加 demand；执行失败不发布。
 
 ### L9 terminal/intermediate 规则
 
-- **要做**：显式 role 规则：公开 `manager::acquire`/`asset_set::acquire` 只接受 terminal；intermediate 请求明确失败；terminal 作为依赖时复用已发布 instance，不隐式发布/加 demand。
+- **要做**：显式 role 规则：load target 只接受 committed terminal；anchor 可绑定任意合法 URI，但 intermediate/未知 URI 保持 unbound 且不触发 load；terminal 作为依赖时复用已发布 instance，不隐式发布/加 demand。
 - **验收**：role gating 测试；role 变更只影响 requestability，不改变值身份或触发重新求值。
 
 ### L10 求值/payload 扩展
@@ -85,7 +92,7 @@
 
 ### L14 生命周期与外部源
 
-- **要做**：`shared_ptr<const any_value>` + pin 保证生命周期；所有写者参与协议；外部文件/网络源必须版本化（source lock/不可变快照）；manual asset 有 value identity。
+- **要做**：`shared_ptr<const any_value>` + pin 保证生命周期；所有写者参与协议；外部文件/网络源必须版本化（source lock/不可变快照）；bindless asset 有 value identity。
 - **验收**：shared_ptr 只解决生命周期，不承担版本语义；外部源变化能触发重新求值或新的 source 版本。
 
 ### L15 与 graph/manager 锁的关系
@@ -98,7 +105,7 @@
 ### L16 key 与范围
 
 - **要做**：key 至少 `(cache_domain, uri, revision)`；revision 只在同一 graph 内保证更新可区分，跨进程/持久化 cache 的额外身份规则另行设计。明确 intermediate 默认进 cache、terminal 用已发布 instance/可选 cache 的策略。
-- **验收**：同 revision 命中、不同 revision 不串用；manual asset 有独立身份规则。
+- **验收**：同 revision 命中、不同 revision 不串用；bindless asset 有独立身份规则。
 
 ### L17 数据结构与 pin
 
@@ -129,7 +136,7 @@
 ### L22 失败分类与错误码
 
 - **要做**：统一 config/stage/plan/producer/execution/cancel/reaping 的错误域；稳定错误码；区分可重试与终态失败；错误消息/路径。
-- **验收**：handle/asset_set/manager 的失败语义一致；测试覆盖每类。
+- **验收**：handle/anchor/manager 的失败语义一致；测试覆盖每类。
 
 ### L23 取消语义补全
 
@@ -182,9 +189,9 @@
 | 1 | gated 范围与 failure domain | 当前单 plan all-or-none；是否允许多 closure 隔离，共享 intermediate 归属需先定 |
 | 2 | 批量提交失败策略 | 用户取消/超时/IO 失败是事务失败还是单 terminal 失败；当前保持 all-or-none |
 | 3 | cache 预算/持久化 | LRU+字节预算+TTL 先做；persistent cache 与环境指纹后置 |
-| 4 | dataflow 锁范围 | 建议覆盖所有值写者；role/metadata-only 走 graph 锁；manual/external source 需 identity |
+| 4 | dataflow 锁范围 | 建议覆盖所有值写者；role/metadata-only 走 graph 锁；bindless/external source 需 identity |
 | 5 | any_value 公开程度 | 若外部 producer/loader 需要 cast/pin，至少公开只读 cast 与 identity；否则 detail |
-| 6 | terminal/intermediate 双角色 | 公开 acquire 只 terminal；terminal 作为依赖复用已发布 instance，不隐式 demand |
+| 6 | terminal/intermediate 双角色 | 公开 load/anchor 只 terminal；terminal 作为依赖复用已发布 instance，不隐式 demand |
 | 7 | 可观测性字段 | 是否需要公共 metrics API 或仅内部 diagnostics |
 
 ## 测试补充

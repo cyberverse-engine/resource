@@ -1,146 +1,118 @@
 # Manager 门面设计
 
-> 模块：Manager 门面（`manager`、私有 `manager::state`、acquire/观察接口、recipe 提交）
->
-> 实现现状见 [manager-module.md](manager-module.md)；剩余工作见 [manager-todo.md](manager-todo.md)；总体设计见 [overall-design.md](overall-design.md)。
+> 状态：截至 2026-12-30，manager 只拥有一个 owner-only `slot_table`；
+> legacy asset-data 表已删除。公开 `acquire`、generic `get(uri)`、range `get`、
+> `compute_updates`、`asset_count`、`asset_contains`、`asset_generation` 已退役。
+> anchor 统计通过返回 `anchor_statistics` 值快照的 `stats()` 提供；加载只通过
+> `spawn_load()` 返回的 `load_handle_type` 提供。
 
 ## 1. 角色
 
-`manager` 是 resource 的唯一组装点与公开门面：
+manager 是资源身份、共享版本、anchor 生命周期和 recipe 加载的公开门面。它：
 
-- 拥有**已提交的 recipe graph**与**已发布的 asset slot 表**，两者共用一把 state mutex；
-- 拥有不可变 `detail::producer_registry`，为 recipe definition 提供非拥有 producer 指针和参数解码；
-- 拥有 `detail::load_coordinator`，把 `spawn_upsert_recipe` / `acquire` 的请求转成计划、执行与提交；
-- 向调用方暴露资产观察、需求登记和 recipe 提交接口，不暴露 graph/plan/coordinator。
+- 保存 committed recipe graph；
+- 拥有 slot table、producer registry 和 load coordinator；
+- 受理 bindless anchor 与托管 URI anchor，包括尚未提交的 future URI；
+- 将 recipe update 转为定义并提交给 coordinator；
+- 提供 typed 当前值查询、快照、anchor 统计、加载请求观察和 owner 诊断。
 
-manager 不实现具体算法：资产存储委托 `asset_slot_set`/`asset_lease`，recipe 转换委托 `recipe_definition`，加载/提交委托 coordinator。它的价值是**所有权、锁编排和公开契约**。
+它不负责线程池实现、GPU/渲染资源或帧准备策略。
 
 ## 2. 成员布局
 
-```cpp
-class manager {
-  detail::producer_registry producers_; // 先于 state_ 声明
-  struct state {
-    detail::recipe_graph graph;
-    detail::asset_slot_set slots;
-    mutable std::shared_mutex mutex;
-  } state_;
-  std::unique_ptr<detail::load_coordinator> coordinator_; // 后于 state_ 声明
-};
+```text
+manager
+  ├─ producers_        producer registry（先声明，先构造/后析构）
+  ├─ slot_table_       owner-only slot/version table
+  ├─ state_            recipe_graph + state shared_mutex
+  └─ coordinator_      unique_ptr，引用 state 与 slot_table
 ```
 
-声明顺序是生命周期契约：
-
-1. `producers_` 先于 `state_` 构造、后于 `state_` 析构：graph 中的 definition 持有非拥有 `producer_base*`，必须保证 registry 比它们活得久。
-2. `coordinator_` 后于 `state_` 构造、先于 `state_` 析构：coordinator 引用 `state_`，且在析构时 join 所有 job；不能反过来。
-3. `coordinator_` 用 `unique_ptr` + 前置声明打破头文件循环：`manager.hpp` 不需要包含 `load_coordinator.hpp`。
-
-`manager.hpp` 因按值持有 registry/state 而包含 `detail/asset_slot_set.hpp`、`detail/recipe_graph.hpp`、`detail/producer_registry.hpp`。这是公开头包含 detail 的**显式例外**；消费者不得命名这些 detail 类型。
+`state_` 的 mutex 只保护 graph；slot-table 有自己的 mutex。协调器的锁嵌套顺序
+固定为 coordinator → state → slot。`manager.hpp` 为按值持有 graph/registry/
+slot-table 的成员而包含对应 detail 头文件；这是公开头文件中允许的 detail
+包含例外。
 
 ## 3. 公开接口契约
 
 ### 3.1 构造/析构
 
-- `manager()`：空 producer registry；资产操作可用，引用 producer 的 upsert 会失败（unknown producer）。
-- `explicit manager(producer_map_type)`：move 进 registry；空 id/空实现抛 `std::invalid_argument`；分配失败抛 `std::bad_alloc`。
-- 不可复制/移动；析构会关闭并 join coordinator 的 in-flight job（阻塞），不得在 pool worker 上析构。
+- 构造可早于 `default_scheduler().init()`；实际加载提交时报告 scheduler 错误。
+- manager 不可复制/移动；析构会 join coordinator 的所有 in-flight job。
 
-### 3.2 观察
+### 3.2 bindless 生命周期
 
-| 接口 | 锁 | 语义 |
-| --- | --- | --- |
-| `get(uri)` | state shared | 当前已发布值；缺失/未加载返回 null；不登记需求 |
-| `get(range, out_generation)` | state shared | 每个唯一 URI 一个值；同一锁内写 generation；缺失/未加载 null；不登记需求 |
-| `compute_updates(held)` | state shared | 按 `shared_ptr` 指针身份比较；只返回变化项；null 表示当前未加载；输入只遍历一次、不复制 |
-| `asset_contains(uri)` | state shared | slot 是否存在（有需求即存在，不代表已加载） |
-| `asset_generation()` | 无锁 | slot set 的 atomic generation |
-| `recipe_revision()` | state shared | 已提交 recipe graph 的 graph-local revision；update commit 后 +1，acquire 不变 |
-| `asset_count()` | state shared | slot 数（含未加载） |
-| `asset_use_count(uri)` | state shared | 当前 lease 需求计数；不存在为 0；不登记需求、不创建 slot |
+- `make_anchor()`：创建 unbound bindless slot，返回一个 owner。
+- `adopt(handle)`：以具体 owner 创建 ready bindless slot。
+- `publish(anchor, handle)`：替换 bindless 当前版本；URI slot/foreign anchor 拒绝。
+- `query(anchor)`：读取当前资源可用性（ready/unbound）；空/foreign 返回 invalid。
+- `pin(anchors)`：返回独立 snapshot，并作为 pending-release 的安全维护点。
+- `reap_pending()`：显式回收零 owner 的排队 slot。
 
-`updates_diff{generation, updated}`：`updated` 只含“held 指针 ≠ current 指针”的 URI；`null` 与 `null` 视为相等；changed 到 null 表示当前卸载。`generation` 是 asset 发布表 epoch，不是 recipe revision；`compute_updates` 不读取也不返回 graph revision，需要 graph epoch 时调用 `recipe_revision()`。
+### 3.3 URI anchor 生命周期与加载
 
-### 3.3 acquire
+- `make_anchor(uri)` 接受任意合法 URI，而不仅是当前已提交的 terminal recipe；
+  无效 URI 抛 `std::invalid_argument`，两个重载都返回 `anchor_handle`；
+- 取得稳定 URI slot、增加 owner，不创建 legacy 记录；
+- `make_anchor` 不提交任何 load；绑定本身只是 demand/identity 操作；
+- 当前未知、intermediate 或 terminal 都只创建/保留稳定 anchor；后续 terminal
+  commit 发布到同一 slot，已有 anchor 自动观察到版本；
+- URI slot 可以在没有 committed recipe 时仅作为 live anchor 的稳定身份存在，
+  不持有当前版本，也不会被加载。
 
-`acquire(uri) -> tuple<asset_lease, load_handle_type>`：
+### 3.4 读取、统计与加载
 
-1. shared lock 查 slot；命中则 `lease.add`，并根据 data 是否为 null 决定是否需要加载；
-2. miss → 释放 shared，取 unique，`find_or_create`，`lease.add`；
-3. 若不需要加载：返回 `{lease, 已完成成功的 handle}`；
-4. 需要加载：释放 state lock，构造 `load_request{acquire, {target}}`，提交 coordinator，返回其 handle。
+- `get<T>(uri)`：从 slot-table 当前 owner 构造 `shared_handle<const T>`；不创建
+  slot、不加 demand；缺失/未加载/类型不匹配返回空；
+- `use_count(uri)`：slot 当前 owner 数；
+- `recipe_revision()`：graph-local revision；
+- `stats(anchors)`：返回调用时刻的 `anchor_statistics`（total/ready/missing），
+  不触发或观察加载；容器通过 `stats()` 委托同一入口；
+- `spawn_load(uri)` / `spawn_load(span<const uri>)`：显式提交一个 load-only
+  request，返回 `load_handle_type`；不创建 anchor/demand，也不在任何 slot 保存
+  请求或结果。空批次成功，无效 URI 返回 `invalid_argument`，未知或
+  intermediate 目标由请求 handle 报告错误。
 
-`acquire(span) -> tuple<asset_lease, load_handle_type>`：
+没有 generic `get(uri)`、range `get`、`compute_updates`、`asset_count`、
+`asset_contains`、`asset_generation` 或公开 `acquire`。
 
-- 空输入 → `{空 lease, 未 attach 的 handle}`；
-- shared lock 遍历：已 lease 的 URI 跳过；全部命中则继续；第一个 miss 释放 shared，取 unique 继续创建剩余 slot；
-- 每个唯一 URI 一条 lease 引用；所有缺数据目标合并为**一个** acquire request（单一失败域）；
-- 无缺失 → 已完成成功 handle。
+### 3.5 recipe 提交
 
-设计约束：
-
-- 需求登记必须**同步**；不提供 async acquire/start acquire。
-- state lock 必须在提交前释放：coordinator 的 `pump()` 会在调用线程上重新取 state lock 派生 plan。
-- acquire 只保证目标有已发布值，不沿反向边扩展；不强制 reload 已发布值。
-- 错误/取消通过 handle 的 `expected<void, error_code>` 返回；unknown target 为 `no_such_file_or_directory`，scheduler 未初始化为其错误码。
-
-### 3.4 recipe 提交
-
-`spawn_upsert_recipe(std::span<const desc::recipe>)`：
-
-- 空 batch → 已完成成功 handle；
-- 逐个 `make_recipe_definition`：
-  - `make_uri(uri)`；失败返回该 error；
-  - producer id 空 → `invalid_argument`；registry 找不到 → `no_such_file_or_directory`；
-  - 依赖名空、依赖 URI 无效、依赖 URI 重复、自依赖 → 返回错误；
-  - `bind_params` 解码 source params；producer 的错误码透传，抛异常 → `invalid_argument`；
-  - 构造 definition（kind/依赖规范化/producer 非空/params 非 source）；异常向调用方传播；
-  - `producer.validate(version, params, declarations)`；false → `invalid_argument`；异常传播；
-- 批量重复 target URI → `invalid_argument`；
-- 全部成功后构造 `load_request{update, definitions}`，提交 coordinator；返回其 handle。
-
-**不**在 manager 做图校验：依赖是否存在、是否成环、是否覆盖已有 recipe、dirty 传播都由 coordinator/pump + plan builder 完成。这样 manager 的转换保持“单条 definition 合法性”，图规则集中在一处。
+- `spawn_upsert_recipe` 把 `desc::recipe` 转为定义；URI/kind、依赖、producer
+  查找、参数绑定和 producer validate 都在提交前完成；
+- 插入式图校验、环检测和执行由 coordinator 负责；
+- 返回 typed load handle，错误/取消在 expected 值中报告。
 
 ## 4. 锁与线程安全
 
-| 路径 | 锁 |
-| --- | --- |
-| `get`/range get/`compute_updates`/`asset_contains`/`asset_count`/`asset_use_count` | state shared |
-| `acquire` 命中 | state shared |
-| `acquire` miss / 创建 slot | state unique |
-| coordinator commit / 未来 reaping | state unique |
-| `asset_generation` | 无锁 atomic |
-| `recipe_revision` | state shared |
-| `spawn_upsert_recipe` 的 definition 转换 | 无 state 锁（只读 registry） |
-| `spawn_upsert_recipe` 提交 | coordinator 自己的锁；pump 内取 state shared |
-
-线程安全承诺：
-
-- 查询/acquire 可并发调用；graph 与 slots 同锁，故读者看到一致的“配置 + 数据”版本。
-- `asset_set`/`asset_lease` 本身不内部同步；调用方需串行化。
-- handle/completion state 内部同步；producer 必须 const/线程安全。
-- manager 不得与 `scheduler::close()` 并发析构；可在 scheduler 对象之后析构（coordinator scope 会被 scheduler close 管到）。
+- `query`/`pin`/`stats`/`get<T>`/`use_count` 读取 slot-table，使用其短路锁；
+- recipe 校验与 graph 读取使用 state shared lock；
+- commit 使用 state unique lock 后再发布到 slot-table；
+- 禁止先拿 slot-table 再拿 state；
+- anchor 析构只入 pending 队列，不在管理锁内析构内容；
+- 公开查询和 anchor 请求可并发，返回值持有 owner/slot 以保持内存安全。
 
 ## 5. 生命周期
 
-- manager 必须比所有 `asset_set`、所有 acquire 调用活得久。
-- lease 通过 `shared_ptr<asset_slot>` 可以在 manager 销毁后继续存活并安全析构；但不能再通过 manager 查询。
-- `get`/`pin` 返回的 `shared_ptr` 让旧值继续存活。
-- coordinator 析构 join 所有 job，确保 job 回调不再访问 `state_`；pending 请求全部完成 `operation_canceled`。
-- registry 在 manager 构造时一次性注入且不可变；按设计 producer 只能在启动时全部加载，明确不支持运行时注册/替换。definition/plan 的非拥有 producer 指针在 manager 生命周期内有效。
+- manager 必须比所有门面调用和 anchor 请求活得久；
+- snapshot、shared_handle、shared_owner 可在 manager 析构后继续读取固定版本；
+- anchor_handle 保持 slot 记录，但不保持 manager 门面；
+- coordinator 析构 join 所有任务；scheduler `close()` 持有 live scope 并排空
+  子 scope。manager 与 `close()` 可以并发析构，两个 join 由共享 scope 串行化。
 
 ## 6. 不变量
 
-1. `state::mutex` 同时保护 graph 与 slots；不存在只持其中一个的公开路径。
-2. 每个 `acquire` 返回的 lease 恰好为唯一输入 URI 各持一条需求；duplicate URI 折叠。
-3. 已发布目标 acquire 不产生 producer 执行；空 batch 返回 unattached handle。
-4. `spawn_upsert_recipe` 只做单条 definition 校验与批量重复 target 检查；图校验在 coordinator。
-5. 观察接口不登记需求、不创建 slot（`asset_contains`/`asset_use_count`/`get`）。
-6. `asset_generation` 单调不减；非空 commit 推进一次。`recipe_revision` 只在 update merge 成功后推进一次；acquire、失败、取消都不改变它；跨 manager 比较无意义。
-7. manager 析构后不再有 job 回调；handle 可以在 manager 之后安全销毁（completion state 由 shared_ptr 持有）。
+1. manager 只有一个 slot table，不再维护 legacy asset table；
+2. anchor 是 demand 权威；loading handle/snapshot 不是 demand；
+3. terminal 输出才进 URI slot，intermediate 只留在 plan；
+4. 旧版本不修改，旧句柄继续保活；
+5. typed 读取不触发加载，也不登记需求；
+6. load handle 只观察加载，不携带资源版本；
+7. graph revision 与 slot-table generation 分离。
 
 ## 7. 明确不在本模块
 
-- 资产值/lease/slot 语义：见 [asset-design.md](asset-design.md)。
-- recipe 描述/图：见 [recipe-design.md](recipe-design.md)。
-- 计划/执行/提交算法：见 [load-design.md](load-design.md)。
-- recipe 查询/编辑 API、reaping：见 [manager-todo.md](manager-todo.md)；producer registry 的一次性加载约束见 [load-design.md](load-design.md) 的 producer 契约。
+- recipe 查询/编辑 API；
+- reload/intermediate cache；
+- prepared frame state；
+- GPU 派生、渲染资源生命周期。

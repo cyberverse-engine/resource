@@ -10,7 +10,6 @@
  */
 #include "cyberverse/resource/detail/producer_registry.hpp"
 
-#include <algorithm>
 #include <exception>
 #include <expected>
 #include <stdexcept>
@@ -32,17 +31,6 @@ producer_registry::producer_registry(producer_map_type producers) : producers_(s
     }
   }
 }
-
-bool producer_registry::contains(std::string_view id) const noexcept { return find(id) != nullptr; }
-
-producer_base* producer_registry::find(std::string_view id) const noexcept {
-  const auto entry = std::find_if(producers_.begin(), producers_.end(), [id](const auto& pair) {
-    return std::string_view{ pair.first } == id;
-  });
-  return entry == producers_.end() ? nullptr : entry->second.get();
-}
-
-bool producer_registry::validate(const desc::producer& descriptor) const noexcept { return contains(descriptor.id); }
 
 std::expected<producer_registry::producer_params_type, std::error_code>
 producer_registry::decode(const producer_base& producer, std::uint32_t version, const producer_params_type& params) {

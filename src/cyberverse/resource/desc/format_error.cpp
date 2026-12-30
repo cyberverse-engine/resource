@@ -57,8 +57,6 @@ const std::error_category& format_category() noexcept {
   return instance;
 }
 
-std::error_code make_error_code(format_errc value) noexcept { return { static_cast<int>(value), format_category() }; }
-
 } // namespace desc
 } // namespace resource
 } // namespace cyberverse

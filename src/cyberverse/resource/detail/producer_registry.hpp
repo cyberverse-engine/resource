@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -72,7 +73,7 @@ public:
    * @param id Producer identifier
    * @return True when the exact id is registered
    */
-  [[nodiscard]] bool contains(std::string_view id) const noexcept;
+  [[nodiscard]] bool contains(std::string_view id) const noexcept { return find(id) != nullptr; }
 
   /**
    * @brief Find the producer registered for @p id.
@@ -80,7 +81,12 @@ public:
    * @param id Producer identifier
    * @return Producer pointer, or null when @p id is not registered
    */
-  [[nodiscard]] producer_base* find(std::string_view id) const noexcept;
+  [[nodiscard]] producer_base* find(std::string_view id) const noexcept {
+    const auto entry = std::find_if(producers_.begin(), producers_.end(), [id](const auto& pair) {
+      return std::string_view{ pair.first } == id;
+    });
+    return entry == producers_.end() ? nullptr : entry->second.get();
+  }
 
   /**
    * @brief Whether @p producer's id is registered.
@@ -91,7 +97,7 @@ public:
    * @param descriptor Recipe producer descriptor
    * @return True when the producer id is registered
    */
-  [[nodiscard]] bool validate(const desc::producer& descriptor) const noexcept;
+  [[nodiscard]] bool validate(const desc::producer& descriptor) const noexcept { return contains(descriptor.id); }
 
   /**
    * @brief Resolve @p id and decode source parameters through its producer.
